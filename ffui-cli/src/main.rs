@@ -19,7 +19,7 @@ use ffui_core::locator::{self, Binaries};
 use ffui_core::probe::{self, MediaInfo};
 use ffui_core::profiles::{self, Library, Profile, Source};
 use ffui_core::resolver::{self, PlanKind};
-use ffui_core::runner::{self, Event, Job, Outcome};
+use ffui_core::runner::{self, Event, Job, Outcome, VerifyWith};
 
 /// Logs older than this are deleted at startup (spec: 30 days).
 const LOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -395,6 +395,7 @@ async fn run_one(bins: &Binaries, caps: &Capabilities, prof: &Profile, input: &P
         duration_sec: r.media.duration_sec,
         discard_if_not_smaller: prof.discard_if_not_smaller,
         log: log.clone(),
+        verify: Some(VerifyWith { ffprobe: bins.ffprobe.clone(), source: Some(r.media.clone()) }),
     };
     let (tx, mut events) = mpsc::unbounded_channel();
     let (control, mut handle) = runner::start(job, Some(tx))?;
@@ -418,13 +419,32 @@ async fn run_one(bins: &Binaries, caps: &Capabilities, prof: &Profile, input: &P
     println!();
 
     match outcome {
-        Outcome::Done { output, in_size, out_size } => println!(
-            "done: {}  ({} -> {}, {:.0}% saved)",
-            output.display(),
-            fmt_mb(in_size),
-            fmt_mb(out_size),
-            100.0 - out_size as f64 * 100.0 / in_size.max(1) as f64
-        ),
+        Outcome::Done { output, in_size, out_size, verification } => {
+            println!(
+                "done: {}  ({} -> {}, {:.0}% saved)",
+                output.display(),
+                fmt_mb(in_size),
+                fmt_mb(out_size),
+                100.0 - out_size as f64 * 100.0 / in_size.max(1) as f64
+            );
+            if let Some(v) = verification {
+                let fmt = |d: Option<f64>| d.map_or("?".into(), |d| format!("{d:.2} s"));
+                let audio = v.audio_sec.iter().map(|a| fmt(*a)).collect::<Vec<_>>().join(", ");
+                let lengths = format!("video {}, audio {}", fmt(v.video_sec), if audio.is_empty() { "none".into() } else { audio });
+                if v.ok() {
+                    println!("verified: {lengths}");
+                } else {
+                    return Err(format!(
+                        "verification failed for {} ({lengths}):
+  - {}",
+                        output.display(),
+                        v.issues.join("
+  - ")
+                    )
+                    .into());
+                }
+            }
+        }
         Outcome::KeptOriginal { in_size, out_size } => println!(
             "kept original: output was {} vs {} original",
             fmt_mb(out_size),

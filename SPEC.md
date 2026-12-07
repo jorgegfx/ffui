@@ -447,6 +447,7 @@ ffmpeg -hide_banner -y -progress pipe:1 -stats_period 0.5 \
 - States: `queued → probing → running → (pass 2) → finalizing → done | failed | cancelled | skipped`.
 - Multi-pass steps (loudnorm, vidstab) run as chained sub-jobs; pass-1 outputs (JSON stats, `.trf` file) live in a per-job temp dir.
 - Write to `name.partial.mp4`, rename on success, so a crash never leaves a half file looking finished.
+- **Verify** every finished output before the rename: ffprobe reads per-stream lengths (`duration`, or MKV's `DURATION` tag) and checks that (a) each audio track is within 0.25 s of the video and (b) every stream is within 0.5 s + 0.1% of the expected length (the source length, minus anything a step trims). An audio/video gap the source already had is added to both tolerances, so it isn't blamed on the encode. A failed check keeps the output but marks the job with the issues ("audio track 1 is 42.00 s but video is 60.00 s"); the CLI exits non-zero.
 - Never overwrite inputs; output naming template default `{name}.{profileSlug}.{ext}`, collision → `-1`, `-2`.
 
 **Cancel / pause**

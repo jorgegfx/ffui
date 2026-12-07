@@ -56,6 +56,8 @@ pub struct VideoInfo {
     pub dar: Option<String>,
     /// Video bitrate in kb/s; estimated from the total when the stream doesn't report it.
     pub bitrate_k: u64,
+    /// Stream length (MP4 `duration`, MKV `DURATION` tag); `None` when not reported.
+    pub duration_sec: Option<f64>,
 }
 
 impl VideoInfo {
@@ -79,6 +81,8 @@ pub struct AudioInfo {
     pub language: Option<String>,
     /// kb/s, 0 = unknown.
     pub bitrate_k: u64,
+    /// Stream length; `None` when not reported.
+    pub duration_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -165,6 +169,7 @@ pub fn parse(json: &[u8], file_size: u64) -> Result<MediaInfo, ProbeError> {
                 sample_rate: num_u64(&s["sample_rate"]).unwrap_or(0) as u32,
                 language,
                 bitrate_k: stream_k,
+                duration_sec: stream_duration(s),
             }),
             Some("subtitle") => {
                 let codec = text(&s["codec_name"]).unwrap_or_default();
@@ -222,8 +227,32 @@ fn parse_video(s: &Value, index: usize, bitrate_k: u64) -> VideoInfo {
         sar: text(&s["sample_aspect_ratio"]).filter(|r| r != "0:1"),
         dar: text(&s["display_aspect_ratio"]).filter(|r| r != "0:1"),
         bitrate_k,
+        duration_sec: stream_duration(s),
         pix_fmt,
     }
+}
+
+/// Stream length in seconds: `duration` (MP4, MOV) or the `DURATION` tag MKV/WebM write
+/// as `HH:MM:SS.nnnnnnnnn` (sometimes suffixed with a language, `DURATION-eng`).
+fn stream_duration(s: &Value) -> Option<f64> {
+    if let Some(d) = num_f64(&s["duration"]).filter(|d| *d > 0.0) {
+        return Some(d);
+    }
+    let tags = s["tags"].as_object()?;
+    tags.iter()
+        .find(|(k, _)| k.to_ascii_uppercase().starts_with("DURATION"))
+        .and_then(|(_, v)| v.as_str())
+        .and_then(parse_clock)
+        .filter(|d| *d > 0.0)
+}
+
+/// `HH:MM:SS.fff` → seconds.
+fn parse_clock(t: &str) -> Option<f64> {
+    let mut parts = t.trim().split(':').rev();
+    let sec: f64 = parts.next()?.parse().ok()?;
+    let min: f64 = parts.next().map_or(Some(0.0), |m| m.parse().ok())?;
+    let hour: f64 = parts.next().map_or(Some(0.0), |h| h.parse().ok())?;
+    Some(hour * 3600.0 + min * 60.0 + sec)
 }
 
 /// Bit depth from a pixel format name: yuv420p10le → 10, p010le → 10, yuv420p → 8.
@@ -277,7 +306,7 @@ mod tests {
           "sample_aspect_ratio": "1:1", "display_aspect_ratio": "16:9",
           "color_transfer": "arib-std-b67", "color_primaries": "bt2020",
           "field_order": "progressive", "r_frame_rate": "60/1", "avg_frame_rate": "60000/1001",
-          "bit_rate": "48000000",
+          "bit_rate": "48000000", "duration": "12.512500",
           "side_data_list": [ { "side_data_type": "Display Matrix", "rotation": -90 } ] },
         { "index": 1, "codec_name": "aac", "codec_type": "audio", "sample_rate": "48000",
           "channels": 2, "bit_rate": "192000", "tags": { "language": "und" } },
@@ -293,7 +322,8 @@ mod tests {
         { "index": 0, "codec_name": "mjpeg", "codec_type": "video", "width": 600, "height": 600,
           "disposition": { "attached_pic": 1 } },
         { "index": 1, "codec_name": "h264", "codec_type": "video", "width": 1920, "height": 1080,
-          "pix_fmt": "yuv420p", "sample_aspect_ratio": "0:1", "avg_frame_rate": "24000/1001" },
+          "pix_fmt": "yuv420p", "sample_aspect_ratio": "0:1", "avg_frame_rate": "24000/1001",
+          "tags": { "DURATION": "00:01:40.016000000" } },
         { "index": 2, "codec_name": "ac3", "codec_type": "audio", "channels": 6,
           "sample_rate": "48000", "tags": { "language": "eng", "BPS": "640000" } },
         { "index": 3, "codec_name": "subrip", "codec_type": "subtitle", "tags": { "language": "spa" } },
@@ -317,6 +347,8 @@ mod tests {
         assert_eq!(v.rotation, -90);
         assert_eq!(v.display_size(), (2160, 3840));
         assert_eq!(v.bitrate_k, 48_000);
+        assert_eq!(v.duration_sec, Some(12.5125));
+        assert_eq!(m.audio[0].duration_sec, None, "not reported");
         assert_eq!(m.audio.len(), 1);
         assert_eq!(m.audio[0].language, None, "'und' is not a language");
         assert_eq!(m.other_streams, 1);
@@ -333,6 +365,7 @@ mod tests {
         assert!(!v.hdr);
         assert_eq!(v.bitrate_k, 5000 - 640, "estimated from total minus audio");
         assert_eq!(m.audio[0].bitrate_k, 640, "read from MKV BPS tag");
+        assert!((v.duration_sec.unwrap() - 100.016).abs() < 1e-9, "read from MKV DURATION tag");
         assert_eq!(m.audio[0].channels, 6);
         assert_eq!(m.subtitles.len(), 2);
         assert!(!m.subtitles[0].image_based);

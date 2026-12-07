@@ -10,3 +10,4 @@ pub mod process;
 pub mod profiles;
 pub mod resolver;
 pub mod runner;
+pub mod verify;

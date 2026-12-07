@@ -13,7 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::probe::MediaInfo;
 use crate::process::ff_command;
+use crate::verify::{self, Verification};
 
 /// After `q`, how long ffmpeg gets to finalize before it is terminated…
 pub const CANCEL_GRACE: Duration = Duration::from_secs(3);
@@ -35,6 +37,15 @@ pub struct Job {
     pub discard_if_not_smaller: bool,
     /// Full stderr goes here when set.
     pub log: Option<PathBuf>,
+    /// Check stream lengths in the finished file (against `duration_sec`) before renaming it.
+    pub verify: Option<VerifyWith>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyWith {
+    pub ffprobe: PathBuf,
+    /// Probe result of the input: an audio/video gap it already had isn't reported.
+    pub source: Option<MediaInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -62,7 +73,9 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum Outcome {
-    Done { output: PathBuf, in_size: u64, out_size: u64 },
+    /// The output is kept even when `verification` found issues; the caller decides
+    /// how to surface them.
+    Done { output: PathBuf, in_size: u64, out_size: u64, verification: Option<Verification> },
     /// `discardIfNotSmaller`: the output was not smaller, so it was deleted.
     KeptOriginal { in_size: u64, out_size: u64 },
     Cancelled,
@@ -191,7 +204,7 @@ async fn drive(
         return Outcome::Cancelled;
     }
     match status {
-        Ok(s) if s.success() => finish(job),
+        Ok(s) if s.success() => finish(job).await,
         Ok(s) => Outcome::Failed {
             message: explain_error(&tail)
                 .map(str::to_string)
@@ -226,7 +239,8 @@ async fn stop_gracefully(
 }
 
 /// Rename the partial file, or delete it when it isn't smaller and the profile says so.
-fn finish(job: &Job) -> Outcome {
+/// Verification runs on the partial file, so a failed rename never hides its result.
+async fn finish(job: &Job) -> Outcome {
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len());
     let (in_size, out_size) = match (size(&job.input), size(&job.partial)) {
         (Ok(i), Ok(o)) => (i, o),
@@ -238,8 +252,12 @@ fn finish(job: &Job) -> Outcome {
         let _ = std::fs::remove_file(&job.partial);
         return Outcome::KeptOriginal { in_size, out_size };
     }
+    let verification = match &job.verify {
+        Some(v) => Some(verify::verify(&v.ffprobe, &job.partial, job.duration_sec, v.source.as_ref()).await),
+        None => None,
+    };
     match std::fs::rename(&job.partial, &job.output) {
-        Ok(()) => Outcome::Done { output: job.output.clone(), in_size, out_size },
+        Ok(()) => Outcome::Done { output: job.output.clone(), in_size, out_size, verification },
         Err(e) => Outcome::Failed {
             message: format!("cannot rename to {}: {e}", job.output.display()),
             stderr_tail: String::new(),

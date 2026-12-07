@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use ffui_core::capabilities::{self, HwStatus};
-use ffui_core::runner::{self, Event, Job, Outcome};
+use ffui_core::runner::{self, Event, Job, Outcome, VerifyWith};
 use ffui_core::{locator, probe, profiles, resolver};
 
 fn scratch(name: &str) -> PathBuf {
@@ -81,10 +81,14 @@ async fn probe_resolve_run_end_to_end() {
         duration_sec: media.duration_sec,
         discard_if_not_smaller: true,
         log: Some(dir.join("job.log")),
+        verify: Some(VerifyWith { ffprobe: bins.ffprobe.clone(), source: Some(media.clone()) }),
     };
     let (_ctl, handle) = runner::start(job, Some(tx)).unwrap();
     let outcome = handle.await.unwrap();
-    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    let Outcome::Done { verification: Some(check), .. } = &outcome else { panic!("{outcome:?}") };
+    assert!(check.ok(), "{check:?}");
+    assert!(check.video_sec.is_some_and(|v| (v - 2.0).abs() < 0.1), "{check:?}");
+    assert_eq!(check.audio_sec.len(), 1);
     assert!(output.exists() && !partial.exists());
 
     let mut last = None;
@@ -139,6 +143,7 @@ async fn pause_resume_and_cancel() {
         duration_sec: 120.0,
         discard_if_not_smaller: false,
         log: None,
+        verify: None,
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (ctl, handle) = runner::start(job, Some(tx)).unwrap();
@@ -161,5 +166,49 @@ async fn pause_resume_and_cancel() {
     assert!(t.elapsed() < runner::CANCEL_KILL, "stopped in {:?}", t.elapsed());
     assert!(!partial.exists(), "partial file deleted");
     assert!(!output.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs ffmpeg on PATH"]
+async fn verification_reports_short_audio() {
+    let bins = locator::locate(None).await.unwrap();
+    let dir = scratch("verify");
+    let input = dir.join("in.mp4");
+    make_clip(&bins.ffmpeg, &input, &[
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
+        "-f", "lavfi", "-i", "sine=f=440",
+        "-t", "4", "-c:v", "libx264", "-c:a", "aac",
+    ])
+    .await;
+    let source = probe::probe(&bins.ffprobe, &input).await.unwrap();
+    let output = dir.join("out.mp4");
+    let partial = runner::partial_path(&output);
+    // A "conversion" that cuts the audio at 1.5 s while the video runs to 4 s.
+    let args: Vec<String> = ["-hide_banner", "-y", "-nostats", "-progress", "pipe:1", "-i"]
+        .map(String::from)
+        .into_iter()
+        .chain([input.to_string_lossy().into_owned()])
+        .chain(["-map", "0", "-c", "copy", "-af", "atrim=0:1.5", "-c:a", "aac"].map(String::from))
+        .chain([partial.to_string_lossy().into_owned()])
+        .collect();
+    let job = Job {
+        ffmpeg: bins.ffmpeg.clone(),
+        args,
+        input: input.clone(),
+        partial,
+        output: output.clone(),
+        duration_sec: source.duration_sec,
+        discard_if_not_smaller: false,
+        log: None,
+        verify: Some(VerifyWith { ffprobe: bins.ffprobe.clone(), source: Some(source) }),
+    };
+    let (_ctl, handle) = runner::start(job, None).unwrap();
+    let outcome = handle.await.unwrap();
+    let Outcome::Done { verification: Some(check), .. } = &outcome else { panic!("{outcome:?}") };
+    eprintln!("{check:?}");
+    assert!(!check.ok());
+    assert!(check.issues[0].starts_with("audio track 1 is 1.5"), "{:?}", check.issues);
+    assert!(output.exists(), "the output is kept; the caller decides");
     std::fs::remove_dir_all(dir).unwrap();
 }
