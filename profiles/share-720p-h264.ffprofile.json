@@ -1,0 +1,37 @@
+{
+  "id": "share-720p-h264",
+  "name": "Share — 720p H.264",
+  "category": "compress",
+  "schemaVersion": 1,
+  "video": {
+    "codecs": ["h264"],
+    "backends": ["nvenc", "qsv", "videotoolbox", "amf", "vaapi", "software"],
+    "quality": 60,
+    "bitDepth": 8,
+    "speed": "balanced"
+  },
+  "limits": {
+    "maxShortSide": 720,
+    "maxLongSide": null,
+    "maxFps": 30,
+    "maxVideoBitrateK": null,
+    "maxFileSizeMB": null,
+    "allowUpscale": false,
+    "maxBitrateRatio": 0.7,
+    "minVideoBitrateK": 700
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateK": 128,
+    "maxChannels": 2,
+    "maxTracks": 1,
+    "copyIfWithin": true,
+    "loudnorm": false
+  },
+  "subtitles": "drop-image-based",
+  "container": { "format": "mp4", "faststart": true },
+  "steps": [],
+  "skipIf": { "withinAllLimits": true },
+  "discardIfNotSmaller": true,
+  "extraArgs": []
+}

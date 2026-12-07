@@ -1,0 +1,165 @@
+//! Integration tests against the real system FFmpeg.
+//! Run with: cargo test -p ffui-core -- --ignored
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+use ffui_core::capabilities::{self, HwStatus};
+use ffui_core::runner::{self, Event, Job, Outcome};
+use ffui_core::{locator, probe, profiles, resolver};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ffui-it-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Generate a test clip with the system ffmpeg.
+async fn make_clip(ffmpeg: &Path, out: &Path, args: &[&str]) {
+    let st = tokio::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-y"])
+        .args(args)
+        .arg(out)
+        .status()
+        .await
+        .unwrap();
+    assert!(st.success());
+}
+
+#[tokio::test]
+#[ignore = "needs ffmpeg on PATH"]
+async fn detect_lists_and_tests_hardware() {
+    let bins = locator::locate(None).await.unwrap();
+    assert!(bins.version_num.is_some_and(|v| v >= (6, 0)), "{bins:?}");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let caps = capabilities::detect(&bins, Some(tx)).await.unwrap();
+    assert!(caps.has_video_encoder("libx264"));
+    assert!(caps.has_filter("scale"));
+    assert!(caps.has_lavfi);
+    assert!(caps.hw_encoders.iter().all(|h| h.status != HwStatus::Untested));
+
+    let mut streamed = 0;
+    while rx.try_recv().is_ok() {
+        streamed += 1;
+    }
+    assert_eq!(streamed, caps.hw_encoders.len(), "every result is streamed");
+    for h in &caps.hw_encoders {
+        eprintln!("{:<20} {:?} 10bit={:?} {:?}ms {}", h.name, h.status, h.supports_10bit, h.test_ms, h.error.as_deref().unwrap_or(""));
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ffmpeg on PATH"]
+async fn probe_resolve_run_end_to_end() {
+    let bins = locator::locate(None).await.unwrap();
+    let caps = capabilities::list(&bins).await.unwrap(); // software only: deterministic
+    let dir = scratch("e2e");
+    let input = dir.join("in put.mp4");
+    make_clip(&bins.ffmpeg, &input, &[
+        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60",
+        "-f", "lavfi", "-i", "sine=f=440",
+        "-t", "2", "-c:v", "libx264", "-b:v", "8M", "-c:a", "aac", "-ac", "6",
+    ])
+    .await;
+
+    let media = probe::probe(&bins.ffprobe, &input).await.unwrap();
+    let prof = profiles::load("share-720p-h264").unwrap();
+    let output = runner::output_path(&input, None, &prof.id, &prof.container.format);
+    let partial = runner::partial_path(&output);
+    let plan = resolver::resolve(&prof, &caps, &media, &input, &partial).unwrap();
+    assert_eq!(plan.encoder.as_deref(), Some("libx264"));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let job = Job {
+        ffmpeg: bins.ffmpeg.clone(),
+        args: plan.args,
+        input: input.clone(),
+        partial: partial.clone(),
+        output: output.clone(),
+        duration_sec: media.duration_sec,
+        discard_if_not_smaller: true,
+        log: Some(dir.join("job.log")),
+    };
+    let (_ctl, handle) = runner::start(job, Some(tx)).unwrap();
+    let outcome = handle.await.unwrap();
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    assert!(output.exists() && !partial.exists());
+
+    let mut last = None;
+    while let Ok(Event::Progress(p)) = rx.try_recv() {
+        last = Some(p);
+    }
+    assert_eq!(last.unwrap().percent, 100.0);
+
+    let out = probe::probe(&bins.ffprobe, &output).await.unwrap();
+    let v = out.video.unwrap();
+    assert_eq!((v.width, v.height), (1280, 720));
+    assert!((v.fps - 30.0).abs() < 0.1);
+    assert_eq!(out.audio[0].channels, 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Next progress event within `within`, skipping other events.
+async fn next_progress(rx: &mut mpsc::UnboundedReceiver<Event>, within: Duration) -> Option<runner::Progress> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(Event::Progress(p))) => return Some(p),
+            Ok(Some(_)) => continue,
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs ffmpeg on PATH"]
+async fn pause_resume_and_cancel() {
+    let bins = locator::locate(None).await.unwrap();
+    let dir = scratch("cancel");
+    let output = dir.join("long.mp4");
+    let partial = runner::partial_path(&output);
+    // A slow 2-minute encode that would take far longer than this test.
+    let args: Vec<String> = [
+        "-hide_banner", "-y", "-nostats", "-progress", "pipe:1", "-stats_period", "0.2",
+        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-t", "120",
+        "-c:v", "libx264", "-preset", "veryslow",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain([partial.to_string_lossy().into_owned()])
+    .collect();
+    let job = Job {
+        ffmpeg: bins.ffmpeg.clone(),
+        args,
+        input: dir.join("unused"),
+        partial: partial.clone(),
+        output: output.clone(),
+        duration_sec: 120.0,
+        discard_if_not_smaller: false,
+        log: None,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (ctl, handle) = runner::start(job, Some(tx)).unwrap();
+
+    assert!(next_progress(&mut rx, Duration::from_secs(10)).await.is_some(), "encode started");
+
+    ctl.pause();
+    assert_eq!(rx.recv().await, Some(Event::Paused));
+    tokio::time::sleep(Duration::from_millis(500)).await; // let in-flight lines arrive
+    while rx.try_recv().is_ok() {}
+    assert!(next_progress(&mut rx, Duration::from_millis(1500)).await.is_none(), "no progress while paused");
+
+    ctl.resume();
+    assert!(next_progress(&mut rx, Duration::from_secs(5)).await.is_some(), "progress after resume");
+
+    let t = Instant::now();
+    ctl.cancel();
+    let outcome = handle.await.unwrap();
+    assert_eq!(outcome, Outcome::Cancelled);
+    assert!(t.elapsed() < runner::CANCEL_KILL, "stopped in {:?}", t.elapsed());
+    assert!(!partial.exists(), "partial file deleted");
+    assert!(!output.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

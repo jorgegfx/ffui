@@ -1,0 +1,50 @@
+# --- Cargo build output ---
+/target/
+**/target/
+
+# Cargo.lock: keep it for binaries/apps (reproducible builds).
+# Uncomment the next line only if this is a library crate and you prefer not to commit it.
+# Cargo.lock
+
+# --- Rust tooling ---
+# rustfmt backups
+**/*.rs.bk
+# MSVC debug symbols (Windows)
+*.pdb
+# coverage / PGO raw profiles
+*.profraw
+*.profdata
+/coverage/
+tarpaulin-report.html
+lcov.info
+
+# Mutation testing / benchmarks
+/mutants.out*/
+/criterion/
+
+# --- Environment & secrets ---
+.env
+.env.*
+!.env.example
+
+# --- IDEs / editors ---
+.idea/
+*.iml
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/launch.json
+*.swp
+*.swo
+*~
+.fleet/
+.zed/
+
+# --- OS files ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs & temp ---
+*.log
+*.tmp

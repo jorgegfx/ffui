@@ -1,0 +1,37 @@
+{
+  "id": "small-720p-hevc",
+  "name": "Small — 720p HEVC",
+  "category": "compress",
+  "schemaVersion": 1,
+  "video": {
+    "codecs": ["hevc"],
+    "backends": ["nvenc", "qsv", "videotoolbox", "amf", "vaapi", "software"],
+    "quality": 60,
+    "bitDepth": 8,
+    "speed": "balanced"
+  },
+  "limits": {
+    "maxShortSide": 720,
+    "maxLongSide": null,
+    "maxFps": 30,
+    "maxVideoBitrateK": null,
+    "maxFileSizeMB": null,
+    "allowUpscale": false,
+    "maxBitrateRatio": 0.6,
+    "minVideoBitrateK": 450
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateK": 96,
+    "maxChannels": 2,
+    "maxTracks": 1,
+    "copyIfWithin": true,
+    "loudnorm": false
+  },
+  "subtitles": "drop-image-based",
+  "container": { "format": "mp4", "faststart": true },
+  "steps": [],
+  "skipIf": { "withinAllLimits": true },
+  "discardIfNotSmaller": true,
+  "extraArgs": []
+}

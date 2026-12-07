@@ -1,0 +1,13 @@
+[package]
+name = "ffui-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ffui-core = { version = "0.1.0", path = "../ffui-core" }
+rfd = "0.18.0"
+slint = "1.19.1"
+tokio = { version = "1.54.1", features = ["full"] }
+
+[build-dependencies]
+slint-build = "1.19.1"
