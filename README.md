@@ -4,7 +4,7 @@ A local, profile-driven front end for FFmpeg, written entirely in Rust.
 
 ffui finds out what your FFmpeg build and GPU can actually do and inspects each input with ffprobe. It then turns a profile such as "Share — 720p H.264" into a checked FFmpeg command and runs it with progress, pause and cancel. It always shows the exact command, so you can learn FFmpeg from it instead of having it hidden.
 
-> **Status: milestone M1 (core + CLI).** The core library and a command-line tool work on Windows (tested with FFmpeg 9.0 and NVENC). The macOS and Linux code paths exist but have not been built or tested yet. The Slint desktop app (`ffui-app`) is a placeholder until M2. See [SPEC.md](SPEC.md) for the full design and roadmap.
+> **Status: M1 done, M2 (desktop app) in progress.** The core library and a command-line tool work on Windows (tested with FFmpeg 9.0 and NVENC). The macOS and Linux code paths exist but have not been built or tested yet. The Slint desktop app (`ffui-app`) is currently a technical spike, not a usable app yet (see [Desktop app](#desktop-app-m2-in-progress)). See [SPEC.md](SPEC.md) for the full design and roadmap.
 
 ## Features
 
@@ -41,6 +41,9 @@ ffui finds out what your FFmpeg build and GPU can actually do and inspects each 
 ```sh
 cargo build --release -p ffui-cli
 # binary: target/release/ffui-cli(.exe)
+
+cargo build --release -p ffui-app
+# binary: target/release/ffui-app(.exe)
 ```
 
 ## Usage
@@ -79,6 +82,27 @@ Global options:
 | --- | --- |
 | `--ffmpeg <path>` | Use this `ffmpeg` binary, or the folder that contains it |
 | `--profiles-dir <path>` | Profiles folder (default: `$FFUI_PROFILES_DIR`, else the app-data folder) |
+
+## Desktop app (M2, in progress)
+
+`ffui-app` is a Slint UI over `ffui-core`, in one native binary. For now it's an early version (a spike) that already encodes your files:
+
+- **Add files** by dropping files or folders on the window, or with *Add files…*. A dropped folder adds the video files directly inside it.
+- **Each file is probed and planned** with the default profile (*Share — 720p H.264*). Its row shows the plan, or why the file is skipped or failed.
+- **Output is written next to the input** as `{name}.share-720p-h264.mp4` (`-1`, `-2`, … if the name is taken). The row shows the output path, and *Show in folder* opens it in the file manager when the encode is done.
+- **Files are encoded one at a time**, each with progress, speed, ETA, pause/resume and cancel. Finished files show the size saved and any verification problems.
+
+```sh
+cargo run --release -p ffui-app
+```
+
+Notes:
+
+- **Widget style is chosen at build time:** `cupertino` on macOS, `fluent` on Windows and Linux. To try another style, set `FFUI_SLINT_STYLE` (`fluent`, `cupertino`, `material`) before building.
+- **File drops** come from winit's own events, which needs Slint's `unstable-winit-030` feature. Slint's `DropArea` doesn't get files dragged in from the OS. Dropping works on Windows (checked by hand). winit 0.30 has no drag and drop on Wayland, so there you use *Add files…*.
+- **Test hook:** `FFUI_SPIKE_ADD="a.mp4;some\folder"` (separate paths with `;` on Windows, `:` elsewhere) adds files at startup, prints each row to stderr when all are finished, and quits.
+
+The rest of M2 (queue that survives restarts, file details with the command preview, Capabilities and Settings screens, installers) is planned in [SPEC.md](SPEC.md#milestones).
 
 ## Profiles
 
@@ -136,7 +160,9 @@ All of these are in the app-data folder (`%APPDATA%\ffui` on Windows):
 ```
 ffui-core/   library: locator, capabilities, probe, resolver, encoders, runner, verify, profiles
 ffui-cli/    command-line front end (M1 test harness)
-ffui-app/    Slint desktop app (M2, not started)
+ffui-app/    Slint desktop app (M2, in progress; currently a spike)
+  build.rs    compiles ui/*.slint with the per-OS widget style
+  ui/         Slint markup
 profiles/    factory default profiles (embedded at build time)
 SPEC.md      product and technical specification
 ```
@@ -159,8 +185,8 @@ The integration tests:
 
 | Milestone | Scope |
 | --- | --- |
-| **M1** (current) | Core and CLI |
-| **M2** | Slint desktop app: queue, file details, Capabilities screen, installers |
+| **M1** (done) | Core and CLI |
+| **M2** (current) | Slint desktop app: queue that survives restarts, file details, Capabilities screen, installers |
 | **M3** | Improvement profiles: deinterlace, denoise, loudnorm, stabilize, HDR→SDR, black-frame trim, aspect fix, preview |
 | **M4** | Profile editor, import and export. v1 ships here |
 | **M5** | Auto-update, notifications, tray icon |

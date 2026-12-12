@@ -1,0 +1,85 @@
+// M2 spike UI: drop or add files; each one is probed, planned with the default
+// profile and encoded, one at a time.
+import { Button, ProgressIndicator, VerticalBox, HorizontalBox, ScrollView } from "std-widgets.slint";
+
+export struct FileRow {
+    name: string,
+    // queued | probing | waiting | running | paused | cancelling | done | kept | skipped | cancelled | failed
+    state: string,
+    percent: float,
+    // One line: plan summary, live progress, or the result.
+    status: string,
+    // Where the encoded file is (or will be) written.
+    output: string,
+}
+
+export component MainWindow inherits Window {
+    title: "ffui — M2 spike";
+    preferred-width: 900px;
+    preferred-height: 560px;
+
+    in property <string> header;
+    in property <[FileRow]> files;
+    in property <bool> hovering;
+
+    callback add-files();
+    callback pause-or-resume(int);
+    callback cancel(int);
+    callback show-output(int);
+
+    VerticalBox {
+        HorizontalBox {
+            padding: 0;
+            Text { text: root.header; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            Button { text: "Add files…"; clicked => { root.add-files(); } }
+        }
+
+        Rectangle {
+            min-height: 56px;
+            border-width: 2px;
+            border-radius: 6px;
+            border-color: root.hovering ? #3b82f6 : #888;
+            background: root.hovering ? #3b82f622 : transparent;
+            Text {
+                text: root.hovering ? "Release to add" : "Drop video files or folders here. Output is written next to each input.";
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                for f[i] in root.files: Rectangle {
+                    border-width: 1px;
+                    border-radius: 6px;
+                    border-color: #8884;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: f.name; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: f.state; vertical-alignment: center; color: f.state == "failed" ? #dc2626 : f.state == "done" ? #16a34a : #888; }
+                            if f.state == "running" || f.state == "paused": Button {
+                                text: f.state == "paused" ? "Resume" : "Pause";
+                                clicked => { root.pause-or-resume(i); }
+                            }
+                            if f.state == "running" || f.state == "paused" || f.state == "waiting": Button {
+                                text: "Cancel";
+                                clicked => { root.cancel(i); }
+                            }
+                            if f.state == "done": Button {
+                                text: "Show in folder";
+                                clicked => { root.show-output(i); }
+                            }
+                        }
+                        if f.state == "running" || f.state == "paused": ProgressIndicator { progress: f.percent / 100; }
+                        Text { text: f.status; wrap: word-wrap; }
+                        if f.output != "": Text { text: "→ " + f.output; color: #888; overflow: elide; }
+                    }
+                }
+            }
+        }
+    }
+}
