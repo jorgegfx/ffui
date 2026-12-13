@@ -384,12 +384,19 @@ fn summary(plan: &Plan) -> String {
 
 /// Open the OS file manager with `path` selected.
 fn reveal(path: &Path) {
-    let result = if cfg!(windows) {
-        // explorer.exe wants `/select,<path>` as one argument.
-        let mut arg = std::ffi::OsString::from("/select,");
+    #[cfg(windows)]
+    let result = {
+        // explorer.exe does its own command-line parsing: it needs `/select,"C:\a b\c.mp4"`.
+        // `Command::arg` would quote the whole argument (`"/select,C:\a b\c.mp4"`) when the
+        // path has spaces, and explorer then ignores it and opens Documents.
+        use std::os::windows::process::CommandExt;
+        let mut arg = std::ffi::OsString::from("/select,\"");
         arg.push(path);
-        std::process::Command::new("explorer").arg(arg).spawn()
-    } else if cfg!(target_os = "macos") {
+        arg.push("\"");
+        std::process::Command::new("explorer").raw_arg(arg).spawn()
+    };
+    #[cfg(not(windows))]
+    let result = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg("-R").arg(path).spawn()
     } else {
         std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()
