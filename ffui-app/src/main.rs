@@ -1,416 +1,707 @@
-//! M2 spike: drop (or add) files; each is probed, planned with the default profile and
-//! encoded next to the input, one encode at a time.
-//!
-//! Proves the wiring the real app depends on:
-//! 1. OS file drops reach the app (winit `DroppedFile` hook; Slint's `DropArea` doesn't
-//!    receive OS drops with the winit backend).
-//! 2. ffui-core on a tokio runtime feeds the Slint UI through throttled
-//!    `upgrade_in_event_loop` calls without stalling the event loop.
-//! 3. The widget style chosen in build.rs per target OS.
-//!
-//! The real queue (persistence, concurrency, per-file profiles) replaces this in phase 1/4.
+// Release builds on Windows are GUI apps: no console window behind the app. Output to
+// stderr (test hook) still works when the app is started with redirected handles.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+//! ffui desktop app: a Slint window over `ffui_core`.
+//!
+//! The queue owns all job state and runs on the tokio runtime. This file keeps the UI
+//! state (`App`, on the UI thread only), turns queue updates into what the screens show
+//! (`view`), and turns UI actions into queue commands.
+//! - OS file drops arrive through the winit `DroppedFile` hook (Slint's `DropArea`
+//!   doesn't receive OS drops with the winit backend).
+//! - The widget style is chosen in build.rs per target OS.
+
+mod platform;
+mod testhook;
+mod view;
+
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
 
-use ffui_core::capabilities::{self, Capabilities};
+use ffui_core::capabilities::Capabilities;
+use ffui_core::diagnostics;
 use ffui_core::locator::{self, Binaries};
-use ffui_core::probe;
-use ffui_core::profiles::{Library, Profile};
-use ffui_core::resolver::{self, Plan, PlanKind};
-use ffui_core::runner::{self, Event, Job, JobControl, Outcome, VerifyWith};
+use ffui_core::profiles::Library;
+use ffui_core::queue::{self, Detection, Item, ItemId, Limits, QueueHandle, State, Update};
+use ffui_core::runner;
+use ffui_core::settings::{self, Settings, Theme};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
-use slint::{ComponentHandle, Model, VecModel, Weak};
-use tokio::sync::{OnceCell, Semaphore};
+use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
 
 slint::include_modules!();
 
-/// The spec's default profile for newly added files.
-const DEFAULT_PROFILE: &str = "share-720p-h264";
-/// Most progress updates sent to the UI per job per second.
-const UI_UPDATE_EVERY: Duration = Duration::from_millis(250);
-const MEDIA_EXTS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "mts", "m2ts", "3gp", "vob",
-];
+/// Longest wait for running jobs to stop when the window closes.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(15);
 
-/// Everything a job task needs; shared across tasks.
-struct Ctx {
-    bins: Binaries,
-    profile: Profile,
-    caps: OnceCell<Capabilities>,
-    /// One encode at a time (the real queue makes this configurable).
-    run_slot: Semaphore,
-    /// Running jobs by row index, for pause/resume/cancel.
-    controls: Mutex<HashMap<usize, JobControl>>,
-    /// Rows cancelled before their encode started.
-    cancelled: Mutex<Vec<usize>>,
+/// UI-side state. Lives on the UI thread only (see `APP`).
+struct App {
     ui: Weak<MainWindow>,
+    rt: tokio::runtime::Handle,
+    queue: Option<QueueHandle>,
+    rows: Rc<VecModel<FileRow>>,
+    /// Latest copy of every item, for File detail and keyboard actions.
+    items: HashMap<ItemId, Item>,
+    /// Thumbnail images by item, keyed by the thumbnail's address so they're built once.
+    thumbs: HashMap<ItemId, (usize, Image)>,
+    library: Library,
+    bins: Option<Binaries>,
+    caps: Option<Arc<Capabilities>>,
+    settings: Settings,
+    /// `None` in test runs: settings are neither read nor written.
+    settings_path: Option<PathBuf>,
+    selected: Option<ItemId>,
+    /// Test runs keep the queue in memory.
+    persist_queue: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the app state. Returns `None` if there is none yet or it's already in use
+/// (a callback re-entered while a native dialog was open): the action is dropped.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
-    let bins = rt.block_on(locator::locate(None))?;
-    let lib = Library::load_default();
-    let profile = lib.get(DEFAULT_PROFILE)?;
+    let test = testhook::TestHook::from_env();
 
-    let ui = MainWindow::new()?;
-    ui.set_header(
-        format!(
-            "Profile: {}  ·  FFmpeg {}  ·  style: {}",
-            profile.name,
-            bins.version,
-            env!("FFUI_SLINT_STYLE")
-        )
-        .into(),
-    );
-    let rows = Rc::new(VecModel::<FileRow>::default());
-    ui.set_files(rows.clone().into());
-
-    let ctx = Arc::new(Ctx {
-        bins,
-        profile,
-        caps: OnceCell::new(),
-        run_slot: Semaphore::new(1),
-        controls: Mutex::default(),
-        cancelled: Mutex::default(),
-        ui: ui.as_weak(),
-    });
-    // Start detection now (cached unless stale) so the first file doesn't wait for it.
-    {
-        let ctx = ctx.clone();
-        rt.spawn(async move {
-            let _ = caps(&ctx).await;
-        });
+    let mut notices = Vec::new();
+    let settings_path = if test.is_some() { None } else { settings::default_path() };
+    let mut settings = match settings_path.as_deref().map(settings::load) {
+        Some((s, problem)) => {
+            notices.extend(problem);
+            s
+        }
+        None => Settings::default(),
+    };
+    let library = Library::load_default();
+    for (path, why) in &library.problems {
+        notices.push(format!("Profile {} skipped: {why}", path.display()));
     }
-
-    let add = {
-        let rows = rows.clone();
-        let ctx = ctx.clone();
-        let handle = rt.handle().clone();
-        move |path: PathBuf| {
-            for input in expand(&path) {
-                let i = rows.row_count();
-                rows.push(FileRow {
-                    name: input.file_name().unwrap_or_default().to_string_lossy().to_string().into(),
-                    state: "queued".into(),
-                    percent: 0.0,
-                    status: input.display().to_string().into(),
-                    output: "".into(),
-                });
-                handle.spawn(process(ctx.clone(), i, input));
+    if library.entry(&settings.default_profile).is_none() {
+        settings.default_profile = Settings::default().default_profile;
+    }
+    let bins = match rt.block_on(locator::locate(settings.ffmpeg_path.as_deref())) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            if settings.ffmpeg_path.is_some() {
+                notices.push(format!("The chosen FFmpeg can't be used ({e}); using the one found automatically."));
+            }
+            match rt.block_on(locator::locate(None)) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    notices.push(format!("{e}. Install it ({}) or choose it on the Capabilities screen.", locator::install_hint()));
+                    None
+                }
             }
         }
     };
+    if let Some(dir) = runner::log_dir() {
+        runner::prune_logs(&dir, Duration::from_secs(30 * 24 * 3600));
+    }
+
+    let ui = MainWindow::new()?;
+    let rows = Rc::new(VecModel::<FileRow>::default());
+    {
+        let b = ui.global::<Bridge>();
+        b.set_files(rows.clone().into());
+        b.set_quality_choices(view::choice_labels(view::QUALITY_CHOICES));
+        b.set_resolution_choices(view::choice_labels(view::RESOLUTION_CHOICES));
+        b.set_backends(view::backend_labels());
+        b.set_app_version(env!("CARGO_PKG_VERSION").into());
+        b.set_data_dir(data_dir().map(|d| d.display().to_string()).unwrap_or_default().into());
+        b.set_profiles_dir(library.dir.display().to_string().into());
+        b.set_notice(notices.join("\n").into());
+    }
+
+    APP.with(|a| {
+        *a.borrow_mut() = Some(App {
+            ui: ui.as_weak(),
+            rt: rt.handle().clone(),
+            queue: None,
+            rows,
+            items: HashMap::new(),
+            thumbs: HashMap::new(),
+            library,
+            bins: None,
+            caps: None,
+            settings,
+            settings_path,
+            selected: None,
+            persist_queue: test.is_none(),
+        })
+    });
+    with_app(|a| {
+        a.refresh_profiles();
+        a.settings_to_ui();
+        match bins {
+            Some(b) => a.start_queue(b),
+            None => a.ui(|ui| ui.global::<Bridge>().set_ffmpeg_line("FFmpeg not found".into())),
+        }
+    });
+
+    wire_callbacks(&ui);
 
     // File drops from the OS file manager.
-    {
-        let weak = ui.as_weak();
-        let add = add.clone();
-        ui.window().on_winit_window_event(move |_, ev| {
-            let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
-            match ev {
-                WindowEvent::HoveredFile(_) => ui.set_hovering(true),
-                WindowEvent::HoveredFileCancelled => ui.set_hovering(false),
-                WindowEvent::DroppedFile(p) => {
-                    ui.set_hovering(false);
-                    add(p.clone());
-                }
-                _ => {}
+    ui.window().on_winit_window_event(|_, ev| {
+        match ev {
+            WindowEvent::HoveredFile(_) => {
+                with_app(|a| a.ui(|ui| ui.global::<Bridge>().set_hovering(true)));
             }
-            EventResult::Propagate
-        });
-    }
-    // "Add files…": the path that works everywhere, including Wayland.
-    let add_for_test = add.clone();
-    ui.on_add_files(move || {
-        let picked = rfd::FileDialog::new()
-            .add_filter("Video", MEDIA_EXTS)
-            .add_filter("All files", &["*"])
-            .pick_files()
-            .unwrap_or_default();
-        picked.into_iter().for_each(&add);
-    });
-    {
-        let ctx = ctx.clone();
-        ui.on_pause_or_resume(move |i| {
-            let Some(ui) = ctx.ui.upgrade() else { return };
-            let Some(row) = ui.get_files().row_data(i as usize) else { return };
-            if let Some(c) = ctx.controls.lock().unwrap().get(&(i as usize)) {
-                if row.state == "paused" { c.resume() } else { c.pause() }
+            WindowEvent::HoveredFileCancelled => {
+                with_app(|a| a.ui(|ui| ui.global::<Bridge>().set_hovering(false)));
             }
-        });
-    }
-    {
-        let ctx = ctx.clone();
-        ui.on_cancel(move |i| {
-            let i = i as usize;
-            // Mark first: a job that starts right now sees it and stops itself.
-            ctx.cancelled.lock().unwrap().push(i);
-            let running = ctx.controls.lock().unwrap().get(&i).cloned();
-            let Some(ui) = ctx.ui.upgrade() else { return };
-            match running {
-                Some(c) => {
-                    c.cancel();
-                    set_row(&ui, i, Some("cancelling"), None, None, None);
-                }
-                None => set_row(&ui, i, Some("cancelled"), None, Some("Cancelled before it started".into()), Some(String::new())),
+            WindowEvent::DroppedFile(p) => {
+                with_app(|a| {
+                    a.ui(|ui| ui.global::<Bridge>().set_hovering(false));
+                    a.add(queue::expand(p));
+                });
             }
-        });
-    }
-    ui.on_show_output(move |i| {
-        if let Some(row) = rows.row_data(i as usize) {
-            reveal(Path::new(row.output.as_str()));
+            _ => {}
         }
+        EventResult::Propagate
     });
 
-    // Test hook: FFUI_SPIKE_ADD="a.mp4;b.mkv" adds files at startup and quits once
-    // every row has finished, printing each row to stderr.
-    let _autotest = slint::Timer::default();
-    if let Some(list) = std::env::var_os("FFUI_SPIKE_ADD") {
-        for p in std::env::split_paths(&list) {
-            add_for_test(p);
-        }
-        let weak = ui.as_weak();
-        _autotest.start(slint::TimerMode::Repeated, Duration::from_millis(200), move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let rows = ui.get_files();
-            let finished = |s: &str| matches!(s, "done" | "kept" | "skipped" | "cancelled" | "failed");
-            if rows.iter().all(|r| finished(&r.state)) {
-                for r in rows.iter() {
-                    eprintln!("[{}] {}\n  {}\n  -> {}", r.state, r.name, r.status.replace('\n', "\n  "), r.output);
-                }
-                let _ = slint::quit_event_loop();
-            }
-        });
-    }
-
+    let _test_timer = test.map(|t| t.start(&ui));
+    ui.invoke_focus_keys();
     ui.run()?;
-    // Leave nothing running behind the closed window; the runner deletes partial files.
-    ctx.controls.lock().unwrap().values().for_each(JobControl::cancel);
-    rt.shutdown_timeout(Duration::from_secs(12));
+
+    // Stop running jobs (they restart on the next launch) and save the queue.
+    if let Some(q) = with_app(|a| a.queue.clone()).flatten() {
+        let _ = rt.block_on(async { tokio::time::timeout(SHUTDOWN_WAIT, q.shutdown()).await });
+    }
+    APP.with(|a| a.borrow_mut().take());
+    rt.shutdown_timeout(Duration::from_secs(2));
     Ok(())
 }
 
-/// A dropped folder adds the media files directly inside it (not recursive).
-fn expand(path: &Path) -> Vec<PathBuf> {
-    if !path.is_dir() {
-        return vec![path.to_path_buf()];
-    }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(path)
-        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default();
-    files.retain(|p| {
-        p.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| MEDIA_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-    });
-    files.sort();
-    files
+/// `<OS app-data dir>/ffui`.
+fn data_dir() -> Option<PathBuf> {
+    settings::default_path().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-async fn caps(ctx: &Ctx) -> Result<&Capabilities, String> {
-    ctx.caps
-        .get_or_try_init(|| async {
-            capabilities::detect_cached(&ctx.bins, false)
-                .await
-                .map(|(c, _)| c)
-                .map_err(|e| format!("capability detection failed: {e}"))
-        })
-        .await
-}
-
-/// Probe → plan → (wait for a slot) → encode → result, updating row `i` throughout.
-async fn process(ctx: Arc<Ctx>, i: usize, input: PathBuf) {
-    let post = |state: Option<&'static str>, percent: Option<f32>, status: Option<String>, output: Option<String>| {
-        let _ = ctx.ui.upgrade_in_event_loop(move |ui| set_row(&ui, i, state, percent, status, output));
-    };
-    let fail = |msg: String| post(Some("failed"), None, Some(msg), None);
-
-    post(Some("probing"), None, None, None);
-    let caps = match caps(&ctx).await {
-        Ok(c) => c,
-        Err(e) => return fail(e),
-    };
-    let media = match probe::probe(&ctx.bins.ffprobe, &input).await {
-        Ok(m) => m,
-        Err(e) => return fail(format!("not a readable media file: {e}")),
-    };
-    let p = &ctx.profile;
-    let plan_for = |output: &Path| resolver::resolve(p, caps, &media, &input, &runner::partial_path(output));
-    let output = runner::output_path(&input, None, &p.id, &p.container.format);
-    let plan = match plan_for(&output) {
-        Ok(plan) => plan,
-        Err(e) => return fail(e.to_string()),
-    };
-    if plan.kind == PlanKind::Skip {
-        return post(Some("skipped"), None, Some(format!("Nothing to do: {}", summary(&plan))), None);
-    }
-    post(Some("waiting"), None, Some(summary(&plan)), Some(output.display().to_string()));
-
-    let _slot = ctx.run_slot.acquire().await.expect("semaphore is never closed");
-    if ctx.cancelled.lock().unwrap().contains(&i) {
-        return;
-    }
-    // An earlier job may have taken the name meanwhile: pick again, re-plan if it changed.
-    let (output, plan) = match runner::output_path(&input, None, &p.id, &p.container.format) {
-        o if o == output => (output, plan),
-        o => match plan_for(&o) {
-            Ok(plan) => (o, plan),
-            Err(e) => return fail(e.to_string()),
-        },
-    };
-    let log = runner::log_dir().map(|d| {
-        let _ = std::fs::create_dir_all(&d);
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis());
-        d.join(format!("{ms}-{i}.log"))
-    });
-    let job = Job {
-        ffmpeg: ctx.bins.ffmpeg.clone(),
-        args: plan.args.clone(),
-        input: input.clone(),
-        partial: runner::partial_path(&output),
-        output: output.clone(),
-        duration_sec: media.duration_sec,
-        discard_if_not_smaller: p.discard_if_not_smaller,
-        log: log.clone(),
-        verify: Some(VerifyWith { ffprobe: ctx.bins.ffprobe.clone(), source: Some(media.clone()) }),
-    };
-    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let (control, mut done) = match runner::start(job, Some(tx)) {
-        Ok(x) => x,
-        Err(e) => return fail(format!("could not start ffmpeg: {e}")),
-    };
-    ctx.controls.lock().unwrap().insert(i, control.clone());
-    if ctx.cancelled.lock().unwrap().contains(&i) {
-        control.cancel();
-    }
-    post(Some("running"), Some(0.0), None, Some(output.display().to_string()));
-
-    let mut last = Instant::now() - UI_UPDATE_EVERY;
-    let outcome = loop {
-        tokio::select! {
-            Some(ev) = events.recv() => match ev {
-                Event::Progress(pr) => {
-                    // Throttle here, on the tokio side, so the UI thread only wakes when needed.
-                    if last.elapsed() < UI_UPDATE_EVERY {
-                        continue;
-                    }
-                    last = Instant::now();
-                    let speed = pr.speed.map_or(String::new(), |s| format!("  ·  {s:.2}x"));
-                    let eta = pr.eta_sec.map_or(String::new(), |e| format!("  ·  ETA {}", fmt_duration(e)));
-                    post(None, Some(pr.percent as f32), Some(format!("{:.1}%{speed}{eta}", pr.percent)), None);
-                }
-                Event::Paused => post(Some("paused"), None, None, None),
-                Event::Resumed => post(Some("running"), None, None, None),
-                Event::Cancelling => post(Some("cancelling"), None, None, None),
-            },
-            res = &mut done => break res,
-        }
-    };
-    ctx.controls.lock().unwrap().remove(&i);
-
-    let log_note = log.map(|l| format!("\nFull log: {}", l.display())).unwrap_or_default();
-    match outcome {
-        Ok(Outcome::Done { output, in_size, out_size, verification }) => {
-            let saved = 100.0 - out_size as f64 * 100.0 / in_size.max(1) as f64;
-            let mut status = format!("{} → {} ({saved:.0}% saved)", fmt_mb(in_size), fmt_mb(out_size));
-            if let Some(v) = verification.filter(|v| !v.ok()) {
-                status.push_str(&format!("\nVerification found problems:\n  - {}", v.issues.join("\n  - ")));
+fn wire_callbacks(ui: &MainWindow) {
+    let b = ui.global::<Bridge>();
+    let id = |i: i32| i as ItemId;
+    let q = |f: &dyn Fn(&QueueHandle)| {
+        with_app(|a| {
+            if let Some(q) = &a.queue {
+                f(q)
             }
-            post(Some("done"), Some(100.0), Some(status), Some(output.display().to_string()));
+        });
+    };
+
+    b.on_dismiss_notice(|| {
+        with_app(|a| a.ui(|ui| ui.global::<Bridge>().set_notice("".into())));
+    });
+
+    // --- queue --------------------------------------------------------------------
+    b.on_add_files(|| {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Video", queue::MEDIA_EXTS)
+            .add_filter("All files", &["*"])
+            .pick_files()
+            .unwrap_or_default();
+        with_app(|a| a.add(picked));
+    });
+    b.on_add_folder(|| {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            with_app(|a| a.add(queue::expand(&dir)));
         }
-        Ok(Outcome::KeptOriginal { in_size, out_size }) => post(
-            Some("kept"),
-            None,
-            Some(format!(
-                "Kept the original: the output ({}) wasn't smaller than the input ({}), so it was deleted",
-                fmt_mb(out_size),
-                fmt_mb(in_size)
-            )),
-            Some(String::new()),
-        ),
-        Ok(Outcome::Cancelled) => post(Some("cancelled"), None, Some("Cancelled; partial output deleted".into()), Some(String::new())),
-        Ok(Outcome::Failed { message, stderr_tail }) => {
-            let hint = runner::explain_error(&stderr_tail).map(|h| format!("{h}\n")).unwrap_or_default();
-            fail(format!("{hint}{message}{log_note}"))
+    });
+    b.on_clear_finished(move || q(&|q| q.clear_finished()));
+    b.on_set_default_profile(|i| {
+        with_app(|a| {
+            if let Some(p) = a.profile_id(i) {
+                a.set_default_profile(&p);
+            }
+        });
+    });
+    b.on_apply_profile_to_all(|i| {
+        with_app(|a| {
+            if let (Some(p), Some(q)) = (a.profile_id(i), &a.queue) {
+                q.set_profile(a.items.keys().copied().collect(), &p);
+            }
+        });
+    });
+    b.on_set_profile(move |i, p| {
+        with_app(|a| {
+            if let (Some(p), Some(q)) = (a.profile_id(p), &a.queue) {
+                q.set_profile(vec![id(i)], &p);
+            }
+        });
+    });
+    b.on_pause_or_resume(|i| {
+        with_app(|a| a.pause_or_resume(i as ItemId));
+    });
+    b.on_cancel(move |i| q(&|q| q.cancel(id(i))));
+    b.on_retry(move |i| q(&|q| q.retry(vec![id(i)])));
+    b.on_remove(move |i| q(&|q| q.remove(vec![id(i)])));
+    b.on_move_item(|i, delta| {
+        with_app(|a| {
+            let Some(pos) = a.row_index(i as ItemId) else { return };
+            let to = (pos as i32 + delta).clamp(0, a.rows.row_count() as i32 - 1) as usize;
+            if let Some(q) = &a.queue {
+                q.move_to(i as ItemId, to);
+            }
+        });
+    });
+    b.on_show_output(|i| {
+        let out = with_app(|a| a.items.get(&(i as ItemId)).and_then(|it| it.output.clone())).flatten();
+        if let Some(o) = out {
+            platform::reveal(&o);
         }
-        Err(e) => fail(format!("internal error: {e}")),
-    }
+    });
+    b.on_open_log(|i| {
+        let log = with_app(|a| a.items.get(&(i as ItemId)).and_then(|it| it.log.clone())).flatten();
+        if let Some(l) = log {
+            platform::open(&l);
+        }
+    });
+    b.on_select(|i| {
+        with_app(|a| a.select((i >= 0).then_some(i as ItemId)));
+    });
+    ui.on_key_pause(|| {
+        with_app(|a| {
+            if let Some(s) = a.selected {
+                a.pause_or_resume(s);
+            }
+        });
+    });
+    ui.on_key_remove(|| {
+        with_app(|a| a.remove_selected());
+    });
+    ui.on_key_select(|delta| {
+        with_app(|a| a.move_selection(delta));
+    });
+
+    // --- file detail ----------------------------------------------------------------
+    b.on_set_overrides(move |i, quality, resolution| {
+        let o = view::overrides_from(quality, resolution);
+        q(&|q| q.set_overrides(id(i), o));
+    });
+
+    // --- capabilities -----------------------------------------------------------------
+    b.on_redetect(|| {
+        with_app(|a| match &a.queue {
+            Some(q) => q.redetect(None),
+            None => a.use_ffmpeg(a.settings.ffmpeg_path.clone()),
+        });
+    });
+    b.on_choose_ffmpeg(|| {
+        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let picked = rfd::FileDialog::new().set_title(format!("Choose {exe}")).set_file_name(exe).pick_file();
+        if let Some(p) = picked {
+            with_app(|a| a.use_ffmpeg(Some(p)));
+        }
+    });
+    b.on_use_auto_ffmpeg(|| {
+        with_app(|a| a.use_ffmpeg(None));
+    });
+
+    // --- profiles ---------------------------------------------------------------------
+    b.on_set_default_profile_id(|p| {
+        with_app(|a| a.set_default_profile(p.as_str()));
+    });
+    b.on_open_profiles_folder(|| {
+        let dir = with_app(|a| a.library.dir.clone());
+        if let Some(d) = dir {
+            let _ = std::fs::create_dir_all(&d);
+            platform::open(&d);
+        }
+    });
+    b.on_reload_profiles(|| {
+        with_app(|a| a.reload_profiles());
+    });
+
+    // --- settings ---------------------------------------------------------------------
+    b.on_choose_output_dir(|| {
+        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+            with_app(|a| a.ui(|ui| ui.global::<Bridge>().set_output_dir(d.display().to_string().into())));
+        }
+    });
+    b.on_clear_output_dir(|| {
+        with_app(|a| a.ui(|ui| ui.global::<Bridge>().set_output_dir("".into())));
+    });
+    b.on_apply_settings(|| {
+        with_app(|a| a.apply_settings_from_ui());
+    });
+    b.on_reset_settings(|| {
+        with_app(|a| {
+            let ffmpeg_path = a.settings.ffmpeg_path.clone();
+            a.settings = Settings { ffmpeg_path, ..Settings::default() };
+            a.settings_to_ui();
+            a.apply_settings_from_ui();
+        });
+    });
+    b.on_open_data_dir(|| {
+        if let Some(d) = data_dir() {
+            let _ = std::fs::create_dir_all(&d);
+            platform::open(&d);
+        }
+    });
 }
 
-fn set_row(ui: &MainWindow, i: usize, state: Option<&str>, percent: Option<f32>, status: Option<String>, output: Option<String>) {
-    let rows = ui.get_files();
-    let Some(mut row) = rows.row_data(i) else { return };
-    // After Cancel, a late update must not flip the row back to an active state.
-    let active = |s: &str| matches!(s, "probing" | "waiting" | "running" | "paused");
-    if matches!(row.state.as_str(), "cancelling" | "cancelled") && state.is_none_or(active) {
-        return;
+impl App {
+    fn ui(&self, f: impl FnOnce(&MainWindow)) {
+        if let Some(ui) = self.ui.upgrade() {
+            f(&ui);
+        }
     }
-    if let Some(s) = state {
-        row.state = s.into();
-    }
-    if let Some(p) = percent {
-        row.percent = p;
-    }
-    if let Some(s) = status {
-        row.status = s.into();
-    }
-    if let Some(o) = output {
-        row.output = o.into();
-    }
-    rows.set_row_data(i, row);
-}
 
-/// "Encode with h264_nvenc: resolution 1920x1080 -> 1280x720; …" plus warnings.
-fn summary(plan: &Plan) -> String {
-    let mut s = match plan.kind {
-        PlanKind::Encode => format!("Encode with {}", plan.encoder.as_deref().unwrap_or("?")),
-        PlanKind::Remux => "Remux (video copied)".to_string(),
-        PlanKind::Skip => "already within every limit of the profile".to_string(),
-    };
-    if !plan.reasons.is_empty() {
-        s.push_str(": ");
-        s.push_str(&plan.reasons.join("; "));
+    fn notice(&self, text: impl Into<SharedString>) {
+        let text = text.into();
+        self.ui(|ui| ui.global::<Bridge>().set_notice(text));
     }
-    for w in &plan.warnings {
-        s.push_str(&format!("\n⚠ {w}"));
+
+    fn start_queue(&mut self, bins: Binaries) {
+        let config = queue::Config {
+            limits: self.settings.concurrency,
+            store: if self.persist_queue { queue::store::default_path() } else { None },
+            out_dir: self.settings.output_dir.clone(),
+            naming_template: self.settings.naming_template.clone(),
+            log_dir: runner::log_dir(),
+            default_profile: self.settings.default_profile.clone(),
+        };
+        let (q, mut updates) = {
+            let _rt = self.rt.enter();
+            queue::start(bins.clone(), self.library.clone(), config)
+        };
+        // Queue updates → UI thread. The queue already throttles progress.
+        self.rt.spawn(async move {
+            while let Some(u) = updates.recv().await {
+                if slint::invoke_from_event_loop(move || {
+                    with_app(|a| a.apply(u));
+                })
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.queue = Some(q);
+        self.set_bins(bins);
     }
-    s
-}
 
-/// Open the OS file manager with `path` selected.
-fn reveal(path: &Path) {
-    #[cfg(windows)]
-    let result = {
-        // explorer.exe does its own command-line parsing: it needs `/select,"C:\a b\c.mp4"`.
-        // `Command::arg` would quote the whole argument (`"/select,C:\a b\c.mp4"`) when the
-        // path has spaces, and explorer then ignores it and opens Documents.
-        use std::os::windows::process::CommandExt;
-        let mut arg = std::ffi::OsString::from("/select,\"");
-        arg.push(path);
-        arg.push("\"");
-        std::process::Command::new("explorer").raw_arg(arg).spawn()
-    };
-    #[cfg(not(windows))]
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg("-R").arg(path).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()
-    };
-    if let Err(e) = result {
-        eprintln!("could not open the file manager: {e}");
+    fn set_bins(&mut self, bins: Binaries) {
+        let line = format!("FFmpeg {}\nstyle: {}", bins.version, env!("FFUI_SLINT_STYLE"));
+        self.bins = Some(bins);
+        self.ui(|ui| ui.global::<Bridge>().set_ffmpeg_line(line.into()));
+        self.refresh_capabilities();
     }
-}
 
-fn fmt_mb(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-}
+    /// Use the ffmpeg at `path` (or find one when `None`), remember the choice, and
+    /// detect its capabilities.
+    fn use_ffmpeg(&mut self, path: Option<PathBuf>) {
+        let found = self.rt.block_on(locator::locate(path.as_deref()));
+        match found {
+            Err(e) => self.notice(format!("Can't use that FFmpeg: {e}")),
+            Ok(bins) => {
+                self.settings.ffmpeg_path = path;
+                self.save_settings();
+                self.notice("");
+                match &self.queue {
+                    Some(q) => {
+                        q.redetect(Some(bins.clone()));
+                        self.set_bins(bins);
+                    }
+                    None => self.start_queue(bins),
+                }
+            }
+        }
+    }
 
-fn fmt_duration(secs: f64) -> String {
-    let s = secs.max(0.0).round() as u64;
-    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+    fn add(&self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        match &self.queue {
+            Some(q) => q.add(files),
+            None => self.notice("FFmpeg wasn't found, so files can't be added. Choose it on the Capabilities screen."),
+        }
+    }
+
+    /// Profile id at combo-box index `i`.
+    fn profile_id(&self, i: i32) -> Option<String> {
+        self.library.entries().get(usize::try_from(i).ok()?).map(|e| e.profile.id.clone())
+    }
+
+    fn profile_index(&self, id: &str) -> i32 {
+        self.library.entries().iter().position(|e| e.profile.id == id).map_or(-1, |i| i as i32)
+    }
+
+    fn profile_name(&self, id: &str) -> String {
+        self.library.entry(id).map_or_else(|| format!("{id} (missing)"), |e| e.profile.name.clone())
+    }
+
+    fn row_index(&self, id: ItemId) -> Option<usize> {
+        self.rows.iter().position(|r| r.id as ItemId == id)
+    }
+
+    fn thumb(&mut self, it: &Item) -> Option<Image> {
+        let t = it.thumbnail.as_ref()?;
+        let key = Arc::as_ptr(t) as usize;
+        if let Some((k, img)) = self.thumbs.get(&it.id)
+            && *k == key
+        {
+            return Some(img.clone());
+        }
+        let img = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&t.rgba, t.width, t.height));
+        self.thumbs.insert(it.id, (key, img.clone()));
+        Some(img)
+    }
+
+    fn row(&mut self, it: &Item) -> FileRow {
+        let thumb = self.thumb(it);
+        view::file_row(it, &self.profile_name(&it.profile_id), thumb)
+    }
+
+    fn apply(&mut self, u: Update) {
+        match u {
+            Update::Added(it) => {
+                let row = self.row(&it);
+                self.rows.push(row);
+                self.items.insert(it.id, it);
+            }
+            Update::Changed(it) => {
+                let row = self.row(&it);
+                if let Some(i) = self.row_index(it.id) {
+                    self.rows.set_row_data(i, row);
+                }
+                let id = it.id;
+                self.items.insert(id, it);
+                if self.selected == Some(id) {
+                    self.refresh_detail();
+                }
+            }
+            Update::Removed(id) => {
+                if let Some(i) = self.row_index(id) {
+                    self.rows.remove(i);
+                }
+                self.items.remove(&id);
+                self.thumbs.remove(&id);
+                if self.selected == Some(id) {
+                    self.select(None);
+                }
+            }
+            Update::Order(order) => {
+                let mut all: Vec<FileRow> = self.rows.iter().collect();
+                all.sort_by_key(|r| order.iter().position(|&id| id == r.id as ItemId));
+                self.rows.set_vec(all);
+            }
+            Update::Notice(n) => self.notice(n),
+            Update::Detection(d) => match d {
+                Detection::Running => self.ui(|ui| ui.global::<Bridge>().set_detecting(true)),
+                Detection::Ready { bins, caps } => {
+                    self.caps = Some(caps);
+                    self.set_bins(bins);
+                    self.refresh_profiles();
+                }
+                Detection::Failed { bins, error } => {
+                    self.caps = None;
+                    self.set_bins(bins);
+                    self.notice(error);
+                }
+            },
+        }
+    }
+
+    // --- selection and File detail ---------------------------------------------------
+
+    fn select(&mut self, id: Option<ItemId>) {
+        self.selected = id.filter(|i| self.items.contains_key(i));
+        self.ui(|ui| ui.global::<Bridge>().set_selected_id(self.selected.map_or(-1, |i| i as i32)));
+        self.refresh_detail();
+        self.ui(|ui| ui.invoke_focus_keys());
+    }
+
+    fn refresh_detail(&self) {
+        let Some(it) = self.selected.and_then(|i| self.items.get(&i)) else {
+            self.ui(|ui| ui.global::<Bridge>().set_has_detail(false));
+            return;
+        };
+        let detail = view::detail(it, self.bins.as_ref().map(|b| b.ffmpeg.as_path()));
+        let (qi, ri) = view::override_indices(&it.overrides);
+        let pi = self.profile_index(&it.profile_id);
+        self.ui(|ui| {
+            let b = ui.global::<Bridge>();
+            b.set_detail(detail);
+            b.set_detail_profile_index(pi);
+            b.set_detail_quality_index(qi);
+            b.set_detail_resolution_index(ri);
+            b.set_has_detail(true);
+        });
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let n = self.rows.row_count() as i32;
+        if n == 0 {
+            return;
+        }
+        let cur = self.selected.and_then(|s| self.row_index(s)).map_or(-1, |i| i as i32);
+        let next = if cur < 0 { if delta > 0 { 0 } else { n - 1 } } else { (cur + delta).clamp(0, n - 1) };
+        let id = self.rows.row_data(next as usize).map(|r| r.id as ItemId);
+        self.select(id);
+    }
+
+    fn pause_or_resume(&self, id: ItemId) {
+        let (Some(it), Some(q)) = (self.items.get(&id), &self.queue) else { return };
+        match it.state {
+            State::Paused => q.resume(id),
+            State::Running => q.pause(id),
+            _ => {}
+        }
+    }
+
+    fn remove_selected(&mut self) {
+        let Some(id) = self.selected else { return };
+        if self.items.get(&id).is_some_and(|it| it.state.is_active()) {
+            return;
+        }
+        let pos = self.row_index(id);
+        if let Some(q) = &self.queue {
+            q.remove(vec![id]);
+        }
+        // Select the row that takes its place (the update removing it arrives later).
+        let next = pos.and_then(|p| self.rows.row_data(p + 1).or_else(|| p.checked_sub(1).and_then(|p| self.rows.row_data(p))));
+        self.select(next.map(|r| r.id as ItemId));
+    }
+
+    // --- profiles ---------------------------------------------------------------------
+
+    fn set_default_profile(&mut self, id: &str) {
+        if self.library.entry(id).is_none() {
+            return;
+        }
+        self.settings.default_profile = id.to_string();
+        self.save_settings();
+        if let Some(q) = &self.queue {
+            q.set_default_profile(id);
+        }
+        self.refresh_profiles();
+    }
+
+    fn reload_profiles(&mut self) {
+        self.library = Library::load(&self.library.dir.clone());
+        if self.library.entry(&self.settings.default_profile).is_none() {
+            self.settings.default_profile = Settings::default().default_profile;
+        }
+        if let Some(q) = &self.queue {
+            q.reload_profiles();
+        }
+        self.refresh_profiles();
+        let items: Vec<Item> = self.rows.iter().filter_map(|r| self.items.get(&(r.id as ItemId)).cloned()).collect();
+        for it in items {
+            let row = self.row(&it);
+            if let Some(i) = self.row_index(it.id) {
+                self.rows.set_row_data(i, row);
+            }
+        }
+    }
+
+    fn refresh_profiles(&self) {
+        let names: Vec<SharedString> = self.library.entries().iter().map(|e| e.profile.name.as_str().into()).collect();
+        let rows = view::profile_rows(&self.library, self.caps.as_deref(), &self.settings.default_profile);
+        let problems: Vec<SharedString> =
+            self.library.problems.iter().map(|(p, why)| format!("{}: {why}", p.display()).into()).collect();
+        let default_index = self.profile_index(&self.settings.default_profile);
+        self.ui(|ui| {
+            let b = ui.global::<Bridge>();
+            b.set_profile_names(view::model(names));
+            b.set_default_profile_index(default_index);
+            let (compress, improve): (Vec<ProfileRow>, Vec<ProfileRow>) = rows.into_iter().partition(|r| r.category == "compress");
+            b.set_compress_profiles(view::model(compress));
+            b.set_improve_profiles(view::model(improve));
+            b.set_profile_problems(view::model(problems));
+        });
+        self.refresh_detail();
+    }
+
+    fn refresh_capabilities(&self) {
+        let Some(bins) = &self.bins else { return };
+        let caps = self.caps.as_deref();
+        let info = view::ffmpeg_info(bins, caps);
+        let (matrix, steps, flags, report) = match caps {
+            Some(c) => (view::matrix(c), view::steps(c), c.configure_flags.join(" "), diagnostics::report(bins, c)),
+            None => (Vec::new(), Vec::new(), String::new(), String::new()),
+        };
+        let detecting = caps.is_none();
+        self.ui(|ui| {
+            let b = ui.global::<Bridge>();
+            b.set_ffmpeg_info(view::model(info));
+            b.set_matrix(view::model(matrix));
+            b.set_steps(view::model(steps));
+            b.set_configure_flags(flags.into());
+            b.set_report(report.into());
+            b.set_detecting(detecting);
+        });
+    }
+
+    // --- settings ---------------------------------------------------------------------
+
+    fn settings_to_ui(&self) {
+        let s = &self.settings;
+        let theme = match s.theme {
+            Theme::System => 0,
+            Theme::Light => 1,
+            Theme::Dark => 2,
+        };
+        self.ui(|ui| {
+            let b = ui.global::<Bridge>();
+            b.set_output_dir(s.output_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default().into());
+            b.set_naming_template(s.naming_template.as_str().into());
+            b.set_sw_limit(s.concurrency.software as i32);
+            b.set_hw_limit(s.concurrency.hardware as i32);
+            b.set_theme_index(theme);
+            b.set_settings_problems("".into());
+            b.set_settings_saved(false);
+            ui.set_theme(theme);
+        });
+    }
+
+    fn apply_settings_from_ui(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let b = ui.global::<Bridge>();
+        let dir = b.get_output_dir();
+        let new = Settings {
+            output_dir: (!dir.is_empty()).then(|| PathBuf::from(dir.as_str())),
+            naming_template: b.get_naming_template().trim().to_string(),
+            concurrency: Limits { software: b.get_sw_limit().max(0) as usize, hardware: b.get_hw_limit().max(0) as usize },
+            theme: match b.get_theme_index() {
+                1 => Theme::Light,
+                2 => Theme::Dark,
+                _ => Theme::System,
+            },
+            ..self.settings.clone()
+        };
+        let problems = new.problems();
+        if !problems.is_empty() {
+            b.set_settings_saved(false);
+            b.set_settings_problems(problems.join("; ").into());
+            return;
+        }
+        b.set_settings_problems("".into());
+        b.set_settings_saved(true);
+        ui.set_theme(b.get_theme_index());
+        if let Some(q) = &self.queue {
+            q.set_output(new.output_dir.clone(), &new.naming_template);
+            q.set_limits(new.concurrency);
+        }
+        self.settings = new;
+        self.save_settings();
+    }
+
+    fn save_settings(&self) {
+        let Some(path) = &self.settings_path else { return };
+        if let Err(e) = settings::save(path, &self.settings) {
+            self.notice(format!("Couldn't save settings to {}: {e}", path.display()));
+        }
+    }
 }

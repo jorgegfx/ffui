@@ -2,6 +2,8 @@
 name = "ffui-app"
 version = "0.1.0"
 edition = "2024"
+description = "A profile-driven desktop front end for FFmpeg"
+authors = ["Jorge Gonzalez"]
 
 [dependencies]
 ffui-core = { version = "0.1.0", path = "../ffui-core" }
@@ -11,3 +13,20 @@ tokio = { version = "1.54.1", features = ["full"] }
 
 [build-dependencies]
 slint-build = "1.19.1"
+
+# Installers: `cargo build --release -p ffui-app`, then
+# `cargo packager --release -p ffui-app --formats <wix|dmg|appimage,deb>`.
+# Output goes to target/release/ (or target/<triple>/release/ with --target).
+[package.metadata.packager]
+productName = "ffui"
+identifier = "io.github.jorgegfx.ffui"
+category = "Video"
+icons = ["assets/icon.png"]
+longDescription = "ffui detects what your FFmpeg build and GPU can do, inspects each video with ffprobe, and turns a profile into a checked FFmpeg command that runs in a queue. FFmpeg is not bundled: install it separately."
+
+[package.metadata.packager.macos]
+minimumSystemVersion = "11.0"
+
+[package.metadata.packager.deb]
+# Desktop libraries Slint (winit, fontconfig) and the file dialogs (GTK 3) load.
+depends = ["libfontconfig1", "libxkbcommon0", "libxkbcommon-x11-0", "libgtk-3-0", "libgl1"]

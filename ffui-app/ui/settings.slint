@@ -1,0 +1,90 @@
+// Settings: output folder, naming, concurrency, theme; About with Slint attribution.
+import { AboutSlint, Button, ComboBox, LineEdit, ScrollView, SpinBox, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Bridge } from "bridge.slint";
+import { Colors, SectionTitle } from "widgets.slint";
+
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 8px;
+    Text { text: label; width: 170px; vertical-alignment: center; }
+    @children
+}
+
+export component SettingsScreen inherits VerticalBox {
+    sv := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: sv.visible-width;
+            spacing: 10px;
+            alignment: start;
+            padding-right: 12px;
+
+            SectionTitle { text: "Output"; }
+            Field {
+                label: "Output folder";
+                Text {
+                    text: Bridge.output-dir == "" ? "Next to each input file" : Bridge.output-dir;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Button { text: "Choose…"; clicked => { Bridge.choose-output-dir(); } }
+                if Bridge.output-dir != "": Button { text: "Next to input"; clicked => { Bridge.clear-output-dir(); } }
+            }
+            Field {
+                label: "File name";
+                LineEdit { text <=> Bridge.naming-template; horizontal-stretch: 1; }
+            }
+            Text {
+                text: "{name} = input file name, {profileSlug} = profile id, {ext} = container. Must contain {name} and end with .{ext}. A taken name gets -1, -2, …";
+                color: Colors.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            SectionTitle { text: "Encoding"; }
+            Field {
+                label: "Software encodes at once";
+                SpinBox { value <=> Bridge.sw-limit; minimum: 1; maximum: 8; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Field {
+                label: "Hardware encodes at once";
+                SpinBox { value <=> Bridge.hw-limit; minimum: 1; maximum: 8; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            SectionTitle { text: "Appearance"; }
+            Field {
+                label: "Theme";
+                ComboBox { model: ["System", "Light", "Dark"]; current-index <=> Bridge.theme-index; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            if Bridge.settings-problems != "": Text { text: "⚠ " + Bridge.settings-problems; color: Colors.error; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Button { text: "Save"; primary: true; clicked => { Bridge.apply-settings(); } }
+                Button { text: "Reset to defaults"; clicked => { Bridge.reset-settings(); } }
+                if Bridge.settings-saved: Text { text: "Saved."; color: Colors.ok; vertical-alignment: center; }
+            }
+
+            Text {
+                text: "ffui collects no telemetry. Settings, the queue, profiles and logs are stored in " + Bridge.data-dir + ".";
+                color: Colors.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                Button { text: "Open data folder"; clicked => { Bridge.open-data-dir(); } }
+            }
+
+            SectionTitle { text: "About"; }
+            Text { text: "ffui " + Bridge.app-version + " — a profile-driven front end for FFmpeg. FFmpeg is not bundled; ffui uses the FFmpeg installed on this computer."; wrap: word-wrap; }
+            // Required by the Slint Royalty-free license: keep it.
+            AboutSlint { height: 180px; }
+        }
+    }
+}

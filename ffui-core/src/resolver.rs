@@ -4,7 +4,6 @@
 //!
 //! Not yet implemented (each reported as a plan warning when a profile asks for it):
 //! `maxFileSizeMB` (two-pass), improvement `steps` (M3), `audio.loudnorm` (M3).
-//! Size estimate (step 7) is not computed yet.
 
 use serde::Serialize;
 use std::path::Path;
@@ -37,6 +36,28 @@ pub struct Plan {
     pub encoder: Option<String>,
     /// ffmpeg arguments (without the program name). Empty when `kind == Skip`.
     pub args: Vec<String>,
+    /// Rough output size in bytes, low and high: a range, not a promise.
+    pub estimate: Option<(u64, u64)>,
+}
+
+impl Plan {
+    /// One line for the UI: "Encode with h264_nvenc: resolution 1920x1080 -> 1280x720; …",
+    /// then one "⚠ …" line per warning.
+    pub fn summary(&self) -> String {
+        let mut s = match self.kind {
+            PlanKind::Encode => format!("Encode with {}", self.encoder.as_deref().unwrap_or("?")),
+            PlanKind::Remux => "Remux (video copied)".to_string(),
+            PlanKind::Skip => "Already within every limit of the profile".to_string(),
+        };
+        if !self.reasons.is_empty() {
+            s.push_str(": ");
+            s.push_str(&self.reasons.join("; "));
+        }
+        for w in &self.warnings {
+            s.push_str(&format!("\n⚠ {w}"));
+        }
+        s
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -238,7 +259,7 @@ pub fn resolve(
     // ---- Skip check ----------------------------------------------------------------
     if reasons.is_empty() {
         if p.skip_if.within_all_limits {
-            return Ok(Plan { kind: PlanKind::Skip, reasons, warnings, encoder: None, args: Vec::new() });
+            return Ok(Plan { kind: PlanKind::Skip, reasons, warnings, encoder: None, args: Vec::new(), estimate: None });
         }
         reencode = true; // the profile asks to always encode
     }
@@ -276,6 +297,10 @@ pub fn resolve(
             a.extend(["-vf".into(), vf.join(",")]);
         }
         a.extend(encoders::video_args(&c.encoder, p.video.quality, &p.video.speed, ten_bit, mp4_like));
+        if let Some(k) = p.video.keyframe_sec {
+            let out_fps = lim.max_fps.map_or(v.fps, |m| v.fps.min(m));
+            a.extend(["-g".into(), ((out_fps * k).round() as u64).max(1).to_string()]);
+        }
         if let Some(k) = cap_k.filter(|_| encoders::honors_maxrate(&c.encoder)) {
             a.extend(["-maxrate".into(), format!("{k}k"), "-bufsize".into(), format!("{}k", k * 2)]);
         }
@@ -299,13 +324,84 @@ pub fn resolve(
     a.extend(p.extra_args.iter().cloned());
     a.push(output.to_string_lossy().into_owned());
 
+    // ---- Size estimate ----------------------------------------------------------------
+    let audio_k: u64 = m
+        .audio
+        .iter()
+        .take(keep_audio)
+        .map(|t| if audio_within(p, t) { if t.bitrate_k > 0 { t.bitrate_k } else { p.audio.bitrate_k } } else { p.audio.bitrate_k })
+        .sum();
+    let source_video_k = if v.bitrate_k > 0 { v.bitrate_k } else { m.bitrate_k.saturating_sub(audio_k) };
+    let (video_k, spread) = match &choice {
+        None => (source_video_k as f64, 0.05),
+        Some(c) => {
+            let (w, h) = scaled_size(dw, dh, lim.max_short_side, lim.max_long_side).unwrap_or((dw, dh));
+            let fps = lim.max_fps.map_or(v.fps, |f| v.fps.min(f)).max(1.0);
+            let mut k = estimate_video_k(&c.codec, p.video.quality, w, h, fps);
+            if let Some(cap) = cap_k {
+                k = k.min(cap as f64);
+            }
+            if source_video_k > 0 {
+                k = k.min(source_video_k as f64 * 1.1); // re-encoding rarely needs more than the source
+            }
+            (k, 0.4)
+        }
+    };
+    let bytes = |f: f64| ((video_k * f + audio_k as f64) * 1000.0 / 8.0 * m.duration_sec) as u64;
+    let estimate = (m.duration_sec > 0.0).then(|| (bytes(1.0 - spread), bytes(1.0 + spread)));
+
     Ok(Plan {
         kind: if choice.is_some() { PlanKind::Encode } else { PlanKind::Remux },
         reasons,
         warnings,
         encoder: choice.map(|c| c.encoder),
         args: a,
+        estimate,
     })
+}
+
+/// The command as one line that can be pasted into a terminal on this OS
+/// (PowerShell or cmd on Windows, a POSIX shell elsewhere).
+pub fn command_line(program: &Path, args: &[String]) -> String {
+    let prog = program.to_string_lossy();
+    let mut line = if cfg!(windows) && prog.contains(' ') {
+        format!("& {}", quote_arg(&prog, true)) // PowerShell needs & to run a quoted path
+    } else {
+        quote_arg(&prog, cfg!(windows))
+    };
+    for a in args {
+        line.push(' ');
+        line.push_str(&quote_arg(a, cfg!(windows)));
+    }
+    line
+}
+
+/// Quote one argument when needed: double quotes for Windows shells, single quotes for
+/// POSIX shells.
+pub fn quote_arg(a: &str, windows: bool) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-_+=/.,:@%".contains(c) || (windows && c == '\\');
+    if !a.is_empty() && a.chars().all(safe) {
+        return a.to_string();
+    }
+    if windows {
+        format!("\"{}\"", a.replace('"', "\\\""))
+    } else {
+        format!("'{}'", a.replace('\'', "'\\''"))
+    }
+}
+
+/// Typical video bitrate (kb/s) for a codec at a profile quality: bits per pixel per
+/// frame at q60, doubling about every 15 quality points. Rough by design; content
+/// changes it a lot, which is why the plan shows a range.
+pub fn estimate_video_k(codec: &str, quality: u32, w: u32, h: u32, fps: f64) -> f64 {
+    let bpp = match codec {
+        "hevc" => 0.045,
+        "av1" => 0.035,
+        "vp9" => 0.04,
+        _ => 0.07, // h264
+    };
+    let q = 2f64.powf((quality as f64 - 60.0) / 15.0);
+    bpp * q * w as f64 * h as f64 * fps / 1000.0
 }
 
 /// Copy the track untouched when it already meets the profile.
@@ -426,6 +522,60 @@ mod tests {
         assert_eq!(arg(&pl, "-c:a:0"), Some("copy"));
         assert_eq!(arg(&pl, "-movflags"), Some("+faststart"));
         assert_eq!(pl.args.last().unwrap(), "out.partial.mp4");
+    }
+
+    #[test]
+    fn estimate_is_a_range_capped_by_the_bitrate_cap() {
+        let m = media(video("hevc", 3840, 2160, 60.0, 40_000), vec![aac(1, 2, 128)]);
+        let pl = plan(&share(), &m);
+        let (lo, hi) = pl.estimate.unwrap();
+        assert!(lo < hi);
+        // 720p30 H.264 q60 ≈ 1.9 Mb/s video + 128 kb/s audio.
+        let mid = estimate_video_k("h264", 60, 1280, 720, 30.0) + 128.0;
+        let expect = mid * 1000.0 / 8.0 * m.duration_sec;
+        assert!((lo as f64) < expect && expect < hi as f64, "{lo} {expect} {hi}");
+
+        // A low-bitrate source: never estimated above ~the source.
+        let m = media(video("h264", 1920, 1080, 30.0, 1500), vec![aac(1, 2, 128)]);
+        let (_, hi) = plan(&share(), &m).estimate.unwrap();
+        assert!((hi as f64) < (1500.0 * 1.1 * 1.4 + 128.0) * 125.0 * m.duration_sec + 1.0);
+    }
+
+    #[test]
+    fn keyframe_interval_follows_output_frame_rate() {
+        let mut p = share();
+        p.video.keyframe_sec = Some(10.0);
+        let m = media(video("h264", 1920, 1080, 60.0, 8000), vec![aac(1, 2, 128)]);
+        assert_eq!(arg(&plan(&p, &m), "-g"), Some("300"), "capped to 30 fps");
+        assert_eq!(arg(&plan(&share(), &m), "-g"), None);
+    }
+
+    #[test]
+    fn new_built_in_profiles_resolve() {
+        let m = media(video("h264", 1920, 1080, 30.0, 8000), vec![aac(1, 2, 192)]);
+        let av1 = crate::profiles::load("smallest-720p-av1").unwrap();
+        let mut caps = sw_caps();
+        caps.encoders.video.push("libsvtav1".into());
+        caps.encoders.audio.push("libopus".into());
+        let pl = plan_with(&av1, &caps, &m);
+        assert_eq!(pl.encoder.as_deref(), Some("libsvtav1"));
+        assert_eq!(arg(&pl, "-c:a:0"), Some("libopus"));
+        let screen = crate::profiles::load("screen-recording").unwrap();
+        let pl = plan(&screen, &m);
+        assert_eq!(arg(&pl, "-g"), Some("300"));
+        assert_eq!(arg(&pl, "-ac:a:0"), Some("1"));
+    }
+
+    #[test]
+    fn quoting_for_each_shell() {
+        assert_eq!(quote_arg("-c:v", false), "-c:v");
+        assert_eq!(quote_arg("in put.mp4", false), "'in put.mp4'");
+        assert_eq!(quote_arg("it's", false), "'it'\\''s'");
+        assert_eq!(quote_arg("scale=1280:720:flags=lanczos", false), "scale=1280:720:flags=lanczos");
+        assert_eq!(quote_arg("pipe:1", true), "pipe:1");
+        assert_eq!(quote_arg(r"C:\a b\c.mp4", true), r#""C:\a b\c.mp4""#);
+        assert_eq!(quote_arg(r"C:\ab\c.mp4", true), r"C:\ab\c.mp4");
+        assert_eq!(quote_arg("", true), "\"\"");
     }
 
     #[test]

@@ -36,7 +36,7 @@ A local desktop app that wraps FFmpeg in a profile-driven UI. It discovers what 
 2. App runs ffprobe on each file and shows a row per file with key stats.
 3. User picks a profile (default: *Share — 720p H.264*).
 4. App shows the resolved plan per file: encoder chosen, target resolution, estimated output size, and any fallback or skip (e.g. "already ≤ 720p and below target bitrate — will remux only").
-5. User clicks Start; jobs run in a queue with progress, ETA and speed.
+5. Jobs start on their own as soon as each file is planned, and run in a queue with progress, ETA and speed. Changing a file's profile before it starts plans it again.
 6. Done view shows input vs output size, % saved, and a link to the output.
 
 **Flow B: improve a single clip**
@@ -305,6 +305,7 @@ Profiles describe **intent** (codec preference, quality, size cap, which improve
 ```
 
 - `quality` is a 0–100 scale the resolver maps per encoder (table below), so users never need to know that x264 CRF and NVENC CQ differ.
+- `keyframeSec` (optional): keyframe interval in seconds, emitted as `-g` at the output frame rate.
 - `speed`: `fast` | `balanced` | `small` maps to encoder presets (x264 `veryfast`/`medium`/`slow`, NVENC `p3`/`p5`/`p7`, SVT-AV1 `10`/`8`/`6`).
 - `limits` are all optional; `null` means no limit. Any combination can be set (see Limits below).
 - `audio.maxTracks`: keep at most N audio tracks (`null` = all). Built-in compression profiles keep 1, which drops commentary and extra-language tracks.
@@ -368,8 +369,8 @@ scale='if(gte(iw,ih),-2,min(720,iw))':'if(gte(iw,ih),min(720,ih),-2)':flags=lanc
 | --- | --- | --- | --- | --- |
 | Share — 720p H.264 (default) | compress | H.264, q60, ≤720p, ≤30 fps, ≤70% of source bitrate (floor 700k) | AAC 128k stereo, 1 track, copied if already within | MP4 + faststart; plays everywhere |
 | Small — 720p HEVC | compress | HEVC, q60, ≤720p, ≤30 fps, ≤60% of source bitrate (floor 450k) | AAC 96k, 1 track, copied if already within | \~40% smaller than H.264; `hvc1` tag for Apple |
-| Smallest — 720p AV1 | compress | AV1 (SVT/NVENC/QSV), q60 | Opus 96k | MKV or MP4; slow in software |
-| Screen recording | compress | H.264, q65, ≤720p, ≤30 fps | AAC 96k mono | Tuned for text and mostly static content; keyframe every 10 s |
+| Smallest — 720p AV1 | compress | AV1 (SVT/NVENC/QSV/AMF/VAAPI), q60, ≤720p, ≤30 fps, ≤50% of source bitrate (floor 350k) | Opus 96k | MP4; slow in software |
+| Screen recording | compress | H.264, q65, ≤720p, ≤30 fps | AAC 96k mono | Tuned for text and mostly static content; keyframe every 10 s (`video.keyframeSec`) |
 | Clean up old footage | improve | source codec family, q80 | loudnorm | auto `bwdif` if interlaced, auto black trim, auto aspect fix, `hqdn3d` denoise, `cropdetect`, auto look |
 | Fix stretched video | improve | source codec family, q80 | copy | `aspect` on with the "Looks stretched?" picker; metadata-only (lossless) when nothing else changes |
 | Enhance look | improve | H.264 q80 | copy | `enhance` on: auto levels + color + light `cas` sharpen |
@@ -417,7 +418,7 @@ Editor behavior:
 4. **Build filter graph** in a fixed order: deinterlace → aspect (square pixels) → crop → denoise → stabilize → tonemap → look (levels, color) → scale → sharpen → frame (crop/pad to ratio) → fps → format. Black trim is not a filter; it becomes `-ss` before `-i` and `-t` on the output. Use GPU filters (`scale_cuda`, `scale_vaapi`) only when the whole chain stays on the GPU; otherwise decode to system memory.
 5. **Map streams:** first video, all audio (downmix above `maxChannels`), subtitles per policy; preserve metadata and rotation.
 6. **Guard:** with `discardIfNotSmaller`, the runner compares sizes after encoding and keeps the original when the output is not smaller.
-7. **Estimate** output size from target bitrate class × duration (shown as a range, not a promise).
+7. **Estimate** output size from target bitrate class × duration (shown as a range, not a promise): a bits-per-pixel figure per codec at the output size and frame rate, scaled by quality, capped by the bitrate cap and the source; ±40% for encodes, ±5% for remuxes.
 8. **Emit plan** = ordered args list + warnings + estimate. The plan is what the UI shows and what the runner executes.
 
 ## Command builder and job execution
@@ -443,8 +444,10 @@ ffmpeg -hide_banner -y -progress pipe:1 -stats_period 0.5 \
 
 **Queue**
 
-- Default concurrency: 1 job for software encoders, 2 for hardware (NVENC consumer cards allow several sessions, but more rarely helps). Configurable.
-- States: `queued → probing → running → (pass 2) → finalizing → done | failed | cancelled | skipped`.
+- Default concurrency: 1 job for software encoders, 2 for hardware (NVENC consumer cards allow several sessions, but more rarely helps). Configurable. The two limits are separate; a remux counts as software.
+- States: `probing → waiting → running ⇄ paused → done | kept | failed | cancelled`, or `skipped` / `failed` straight after planning. `waiting` means planned and waiting for a free slot: files start on their own, in queue order. `kept` = the output wasn't smaller, so the original was kept. Multi-pass steps (M3) add `pass 2` and `finalizing` after `running`.
+- The queue is saved to `queue.json` (written to a temp file, then renamed) and survives restarts. Probe results and plans are not saved: on load, unfinished files are probed and planned again. Jobs stopped by closing the app start again on the next launch; a job cut off by an unexpected exit is restarted once, and the second time it is marked failed so a file that crashes the app can't loop. The `.partial` files of interrupted runs are deleted.
+- An output name is chosen when the job starts and must not be on disk or held by another running job.
 - Multi-pass steps (loudnorm, vidstab) run as chained sub-jobs; pass-1 outputs (JSON stats, `.trf` file) live in a per-job temp dir.
 - Write to `name.partial.mp4`, rename on success, so a crash never leaves a half file looking finished.
 - **Verify** every finished output before the rename: ffprobe reads per-stream lengths (`duration`, or MKV's `DURATION` tag) and checks that (a) each audio track is within 0.25 s of the video and (b) every stream is within 0.5 s + 0.1% of the expected length (the source length, minus anything a step trims). An audio/video gap the source already had is added to both tolerances, so it isn't blamed on the encode. A failed check keeps the output but marks the job with the issues ("audio track 1 is 42.00 s but video is 60.00 s"); the CLI exits non-zero.
@@ -464,17 +467,17 @@ Five screens behind a left sidebar; Queue is home.
 | Screen | What it shows | Key actions |
 | --- | --- | --- |
 | **Queue** (home) | Drop zone; one row per file: thumbnail, name, duration, resolution, codec, size, HDR/interlaced badges, chosen profile, resolved encoder, estimated output size, status + progress bar, ETA | Add files/folder, set profile per file or for all, reorder, start/pause/cancel, open output, show log |
-| **File detail** (drawer) | Full MediaInfo, all streams, resolved plan with warnings ("QSV unavailable — using libx264"), **command preview** with copy button | Toggle steps, override quality/resolution for this file, run 10 s preview, open side-by-side compare |
-| **Profiles** | Default (factory or modified) and custom profiles grouped by Compress / Improve; per profile a capability badge: ✅ ready, ⚠️ will fall back, ❌ no usable encoder | New, duplicate, edit any profile (form ↔ JSON), reset a modified default, delete a user profile, validate, import/export `.ffprofile.json`, set default |
+| **File detail** (drawer) | Full MediaInfo, all streams, resolved plan with warnings ("QSV unavailable — using libx264"), **command preview** with copy button | Change this file's profile, override quality/resolution for this file; toggle steps, run 10 s preview and open side-by-side compare (M3) |
+| **Profiles** | Default (factory or modified) and custom profiles grouped by Compress / Improve; per profile a capability badge: ✅ ready, ⚠️ will fall back, ❌ no usable encoder | Set default, open the profiles folder, reload (M2); new, duplicate, edit (form ↔ JSON), reset, delete, validate, import/export `.ffprofile.json` (M4) |
 | **Capabilities** | FFmpeg path + version + build flags; matrix of codec (H.264, HEVC, AV1, VP9) × backend (Software, NVENC, QSV, VAAPI, VideoToolbox, AMF) with status and test time; filter availability for each improvement step | Re-detect, choose a different FFmpeg binary, copy diagnostics report |
-| **Settings** | Output folder, naming template, concurrency, temp dir, theme, telemetry off by default; About page with Slint attribution | Reset to defaults |
+| **Settings** | Output folder, naming template, concurrency, theme; no telemetry is collected; About with Slint attribution. (Temp dir arrives with the multi-pass steps in M3.) | Save, reset to defaults |
 
 **UX rules**
 
 - Every fallback, skip or auto-enabled step is shown as a visible chip on the file row, never silent.
 - The command preview updates live as options change and is always copy-pasteable into a terminal.
 - Destructive actions (cancel batch, delete profile) confirm once; nothing ever overwrites an input file.
-- Keyboard: `Space` start/pause, `Del` remove row, `Cmd/Ctrl+Enter` start all.
+- Keyboard: `Space` pause/resume, `Del` remove row, `↑`/`↓` select, `Esc` close File detail. (No start shortcut: files start on their own.)
 
 ## Tech stack, storage, packaging
 
@@ -488,9 +491,9 @@ Five screens behind a left sidebar; Queue is home.
 
 **How the UI is built**
 
-- Winit backend with the FemtoVG (OpenGL) renderer by default; software renderer as fallback. Widget style: `fluent` on Windows, `cupertino` on macOS, `fluent` or `material` on Linux, chosen at startup.
+- Winit backend with the FemtoVG (OpenGL) renderer by default; software renderer as fallback. Widget style: `fluent` on Windows and Linux, `cupertino` on macOS, chosen at build time (Slint compiles the style in; `FFUI_SLINT_STYLE` overrides it).
 - Screens are Slint components; lists and tables bind to Rust `VecModel`s that the core updates. Long-running work stays on tokio worker threads and posts results back with `slint::invoke_from_event_loop`, so the UI never blocks.
-- Adding files: native "Add files" / "Add folder" dialogs through `rfd`, plus a `DropArea` that accepts files dropped from the OS file manager on platforms where Slint supports external drops (verify per OS in M2; the buttons are the guaranteed path).
+- Adding files: native "Add files" / "Add folder" dialogs through `rfd`, plus files dropped from the OS file manager. Slint's `DropArea` doesn't receive OS drops with the winit backend, so drops come from winit's `DroppedFile` event (Slint's `unstable-winit-030` feature). Works on Windows; winit 0.30 has no drag and drop on Wayland, where the buttons are the path.
 - Keyboard shortcuts, tooltips and the tray icon (for "queue finished" in M5) use Slint's built-in support.
 - Developers can edit UI with Slint's live preview (`SLINT_LIVE_PREVIEW=1`) without restarting the app.
 
@@ -536,9 +539,10 @@ ffui/
 **Storage** (OS app-data dir)
 
 - `capabilities.json` — cache from detection.
+- `queue.json` — the queue (input, profile, state and result per file); an unreadable file is moved to `queue.bad.json`.
 - `profiles/*.ffprofile.json` — one file per user profile or modified default (easy to share and version); read at runtime.
-- `history.sqlite` — jobs, plans, results, input/output sizes; logs in `logs/<jobId>.log`, pruned after 30 days.
-- `settings.json`.
+- `history.sqlite` (M4) — jobs, plans, results, input/output sizes; logs in `logs/<jobId>.log`, pruned after 30 days.
+- `settings.json` — output folder, naming template, concurrency, theme, default profile, chosen FFmpeg binary.
 
 **FFmpeg distribution**
 
@@ -586,6 +590,7 @@ ffui/
 | Editing default profiles | Allowed: profiles load at runtime from the profiles folder over embedded factory defaults; a same-id file overrides a default, *Reset* restores it |
 | FFmpeg distribution | Always the system build; never bundled |
 | Watch folders | Not in v1 |
+| Queue start and storage | Files start as soon as they are planned (no Start button); the queue is saved to `queue.json`, and `history.sqlite` arrives with the history view in M4 |
 | Image subtitles in MP4 | Dropped, with a visible warning; text subtitles converted to `mov_text` |
 | Black frames | Detected with `blackdetect` + `silencedetect`; leading/trailing black that is also silent is trimmed; middle segments are reported only in v1 |
 | Stretched ("skinny and tall") video | Detected from SAR/resolution metadata; strong cases auto-fixed to 16:9, ambiguous ones confirmed by the user in a side-by-side picker; no ML in v1 |

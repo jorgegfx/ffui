@@ -1,85 +1,98 @@
-// M2 spike UI: drop or add files; each one is probed, planned with the default
-// profile and encoded, one at a time.
-import { Button, ProgressIndicator, VerticalBox, HorizontalBox, ScrollView } from "std-widgets.slint";
+// ffui main window: sidebar with Queue (home, with the File detail drawer), Profiles,
+// Capabilities and Settings.
+import { Button, Palette } from "std-widgets.slint";
+import { Bridge } from "bridge.slint";
+import { Colors, NavItem } from "widgets.slint";
+import { QueueScreen } from "queue.slint";
+import { CapabilitiesScreen } from "capabilities.slint";
+import { ProfilesScreen } from "profiles.slint";
+import { SettingsScreen } from "settings.slint";
 
-export struct FileRow {
-    name: string,
-    // queued | probing | waiting | running | paused | cancelling | done | kept | skipped | cancelled | failed
-    state: string,
-    percent: float,
-    // One line: plan summary, live progress, or the result.
-    status: string,
-    // Where the encoded file is (or will be) written.
-    output: string,
-}
+export { Bridge }
 
 export component MainWindow inherits Window {
-    title: "ffui — M2 spike";
-    preferred-width: 900px;
-    preferred-height: 560px;
+    title: "ffui";
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    min-width: 820px;
+    min-height: 480px;
+    icon: @image-url("../assets/icon.png");
 
-    in property <string> header;
-    in property <[FileRow]> files;
-    in property <bool> hovering;
+    // 0 queue, 1 profiles, 2 capabilities, 3 settings
+    in-out property <int> screen: 0;
+    // 0 system, 1 light, 2 dark (Settings applies it here).
+    in property <int> theme: 0;
 
-    callback add-files();
-    callback pause-or-resume(int);
-    callback cancel(int);
-    callback show-output(int);
+    // Queue keys that work while a row is selected.
+    callback key-pause();
+    callback key-remove();
+    callback key-select(int);
 
-    VerticalBox {
-        HorizontalBox {
-            padding: 0;
-            Text { text: root.header; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-            Button { text: "Add files…"; clicked => { root.add-files(); } }
+    changed theme => { self.apply-theme(); }
+    init => { self.apply-theme(); }
+    function apply-theme() {
+        Palette.color-scheme = theme == 1 ? ColorScheme.light : theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if root.screen != 0 { return reject; }
+            if e.text == " " { root.key-pause(); return accept; }
+            if e.text == Key.Delete { root.key-remove(); return accept; }
+            if e.text == Key.UpArrow { root.key-select(-1); return accept; }
+            if e.text == Key.DownArrow { root.key-select(1); return accept; }
+            if e.text == Key.Escape { Bridge.select(-1); return accept; }
+            reject
         }
 
-        Rectangle {
-            min-height: 56px;
-            border-width: 2px;
-            border-radius: 6px;
-            border-color: root.hovering ? #3b82f6 : #888;
-            background: root.hovering ? #3b82f622 : transparent;
-            Text {
-                text: root.hovering ? "Release to add" : "Drop video files or folders here. Output is written next to each input.";
-            }
-        }
-
-        ScrollView {
-            vertical-stretch: 1;
-            VerticalLayout {
-                alignment: start;
-                spacing: 10px;
-                for f[i] in root.files: Rectangle {
-                    border-width: 1px;
-                    border-radius: 6px;
-                    border-color: #8884;
-                    VerticalLayout {
-                        padding: 8px;
-                        spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Text { text: f.name; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            Text { text: f.state; vertical-alignment: center; color: f.state == "failed" ? #dc2626 : f.state == "done" ? #16a34a : #888; }
-                            if f.state == "running" || f.state == "paused": Button {
-                                text: f.state == "paused" ? "Resume" : "Pause";
-                                clicked => { root.pause-or-resume(i); }
-                            }
-                            if f.state == "running" || f.state == "paused" || f.state == "waiting": Button {
-                                text: "Cancel";
-                                clicked => { root.cancel(i); }
-                            }
-                            if f.state == "done": Button {
-                                text: "Show in folder";
-                                clicked => { root.show-output(i); }
-                            }
-                        }
-                        if f.state == "running" || f.state == "paused": ProgressIndicator { progress: f.percent / 100; }
-                        Text { text: f.status; wrap: word-wrap; }
-                        if f.output != "": Text { text: "→ " + f.output; color: #888; overflow: elide; }
-                    }
+        HorizontalLayout {
+            Rectangle {
+                width: 170px;
+                background: Palette.alternate-background;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    alignment: start;
+                    Text { text: "ffui"; font-size: 20px; font-weight: 800; height: 40px; vertical-alignment: center; }
+                    NavItem { text: "Queue"; active: root.screen == 0; clicked => { root.screen = 0; keys.focus(); } }
+                    NavItem { text: "Profiles"; active: root.screen == 1; clicked => { root.screen = 1; } }
+                    NavItem { text: "Capabilities"; active: root.screen == 2; clicked => { root.screen = 2; } }
+                    NavItem { text: "Settings"; active: root.screen == 3; clicked => { root.screen = 3; } }
+                }
+                Text {
+                    x: 8px;
+                    y: parent.height - self.height - 8px;
+                    width: parent.width - 16px;
+                    text: Bridge.ffmpeg-line;
+                    color: Colors.muted;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
             }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 8px;
+                spacing: 6px;
+                if Bridge.notice != "": Rectangle {
+                    border-radius: 6px;
+                    background: Colors.warn.with-alpha(0.15);
+                    HorizontalLayout {
+                        padding: 6px;
+                        spacing: 8px;
+                        Text { text: "⚠ " + Bridge.notice; color: Colors.warn; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+                        Button { text: "Dismiss"; clicked => { Bridge.dismiss-notice(); } }
+                    }
+                }
+                if root.screen == 0: QueueScreen { vertical-stretch: 1; }
+                if root.screen == 1: ProfilesScreen { vertical-stretch: 1; }
+                if root.screen == 2: CapabilitiesScreen { vertical-stretch: 1; }
+                if root.screen == 3: SettingsScreen { vertical-stretch: 1; }
+            }
         }
+    }
+
+    public function focus-keys() {
+        keys.focus();
     }
 }

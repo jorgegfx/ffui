@@ -4,7 +4,7 @@ A local, profile-driven front end for FFmpeg, written entirely in Rust.
 
 ffui finds out what your FFmpeg build and GPU can actually do and inspects each input with ffprobe. It then turns a profile such as "Share — 720p H.264" into a checked FFmpeg command and runs it with progress, pause and cancel. It always shows the exact command, so you can learn FFmpeg from it instead of having it hidden.
 
-> **Status: M1 done, M2 (desktop app) in progress.** The core library and a command-line tool work on Windows (tested with FFmpeg 9.0 and NVENC). The macOS and Linux code paths exist but have not been built or tested yet. The Slint desktop app (`ffui-app`) is currently a technical spike, not a usable app yet (see [Desktop app](#desktop-app-m2-in-progress)). See [SPEC.md](SPEC.md) for the full design and roadmap.
+> **Status: M2 (desktop app) built and tested on Windows.** The core library, command-line tool and desktop app work on Windows (tested with FFmpeg 9.0 and NVENC), and the Windows installer builds. The macOS and Linux code paths and installers are set up in CI but have not been run yet. See [SPEC.md](SPEC.md) for the full design and roadmap.
 
 ## Features
 
@@ -83,14 +83,25 @@ Global options:
 | `--ffmpeg <path>` | Use this `ffmpeg` binary, or the folder that contains it |
 | `--profiles-dir <path>` | Profiles folder (default: `$FFUI_PROFILES_DIR`, else the app-data folder) |
 
-## Desktop app (M2, in progress)
+## Desktop app
 
-`ffui-app` is a Slint UI over `ffui-core`, in one native binary. For now it's an early version (a spike) that already encodes your files:
+`ffui-app` is a Slint UI over `ffui-core`, in one native binary. A sidebar switches between four screens.
 
-- **Add files** by dropping files or folders on the window, or with *Add files…*. A dropped folder adds the video files directly inside it.
-- **Each file is probed and planned** with the default profile (*Share — 720p H.264*). Its row shows the plan, or why the file is skipped or failed.
-- **Output is written next to the input** as `{name}.share-720p-h264.mp4` (`-1`, `-2`, … if the name is taken). The row shows the output path, and *Show in folder* opens it in the file manager when the encode is done.
-- **Files are encoded one at a time**, each with progress, speed, ETA, pause/resume and cancel. Finished files show the size saved and any verification problems.
+**Queue** (home)
+- **Add files** by dropping files or folders on the window, or with *Add files…* / *Add folder…*. A folder adds the video files directly inside it.
+- **Each file is probed, planned and started automatically** with the profile chosen under *Profile for new files* (default: *Share — 720p H.264*); *Apply to all* switches every file that hasn't started.
+- **Each row shows** a thumbnail, duration, resolution, codec, frame rate, audio and size; the encoder and an estimated output size; labels for HDR, interlaced, remux-only, skipped, kept original, verification problems and every fallback or warning; then progress, speed and ETA.
+- **Up to 1 software and 2 hardware encodes run at once** (configurable), each with pause/resume and cancel. *Retry* runs a failed or cancelled file again; ▲/▼ change which waiting file runs next; *Log* opens ffmpeg's output; *Show* opens a finished output in the file manager; *Remove* and *Clear finished* tidy the list.
+- **Keyboard:** Space pause/resume, Delete remove, ↑/↓ select, Esc close details.
+- **The queue survives restarts.** It is saved to `queue.json`. Files that were waiting or encoding when the app closed start again on the next launch, and their half-written outputs are deleted. A file whose encode was cut off twice by the app closing unexpectedly is marked failed instead, so a file that crashes the app can't loop.
+
+**File detail** (click a row): the result, the plan with its reasons and warnings, the exact FFmpeg command with a *Copy* button (it runs as-is in a terminal), the file's info and every stream. The file's profile, quality and resolution can be changed here until it starts encoding.
+
+**Profiles:** every profile, grouped by Compress / Improve, with a badge saying whether it works on this machine (✅ ready, ⚠️ will fall back, ❌ no usable encoder). *Use for new files*, *Open profiles folder* and *Reload* (after editing the JSON files). The profile editor is M4.
+
+**Capabilities:** the FFmpeg path, version and build flags; a codec × backend table (H.264, HEVC, AV1, VP9 × Software, NVENC, QSV, VAAPI, VideoToolbox, AMF) with each hardware encoder's test result and time; which filters the improvement steps need; a diagnostics report with *Copy*. *Re-detect* runs detection again (e.g. after a driver update); *Choose FFmpeg…* uses another build.
+
+**Settings:** output folder (default: next to each input), file name template, encodes at once, theme (system / light / dark), and About with the Slint attribution. Saved to `settings.json`.
 
 ```sh
 cargo run --release -p ffui-app
@@ -100,9 +111,21 @@ Notes:
 
 - **Widget style is chosen at build time:** `cupertino` on macOS, `fluent` on Windows and Linux. To try another style, set `FFUI_SLINT_STYLE` (`fluent`, `cupertino`, `material`) before building.
 - **File drops** come from winit's own events, which needs Slint's `unstable-winit-030` feature. Slint's `DropArea` doesn't get files dragged in from the OS. Dropping works on Windows (checked by hand). winit 0.30 has no drag and drop on Wayland, so there you use *Add files…*.
-- **Test hook:** `FFUI_SPIKE_ADD="a.mp4;some\folder"` (separate paths with `;` on Windows, `:` elsewhere) adds files at startup, prints each row to stderr when all are finished, and quits.
+- **If FFmpeg isn't found,** the app still opens, shows how to install it, and *Choose FFmpeg…* on the Capabilities screen points it at a binary.
+- **Test hook:** `FFUI_TEST_ADD="a.mp4;some\folder"` (separate paths with `;` on Windows, `:` elsewhere) adds files at startup with default settings, prints each row and the first file's command to stderr when all are finished, and quits. It uses an unsaved queue, so your `queue.json` and `settings.json` are left alone. Add `FFUI_TEST_SNAPSHOT=<dir>` to also save a picture of every screen (raw RGBA; the file name gives the size for `ffmpeg -f rawvideo -pix_fmt rgba -s <w>x<h> -i f.rgba f.png`).
 
-The rest of M2 (queue that survives restarts, file details with the command preview, Capabilities and Settings screens, installers) is planned in [SPEC.md](SPEC.md#milestones).
+## Installers
+
+Installers are built with [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) (`cargo install cargo-packager --locked`), configured in `ffui-app/Cargo.toml`:
+
+```sh
+cargo build --release -p ffui-app
+cargo packager --release -p ffui-app --formats wix        # Windows: .msi
+cargo packager --release -p ffui-app --formats appimage,deb  # Linux
+cargo packager --release -p ffui-app --formats dmg        # macOS
+```
+
+Build the app first (`cargo build --release -p ffui-app`); installers are written to `target/release/` (`target/<triple>/release/` with `--target`). The GitHub Actions workflow (`.github/workflows/ci.yml`) tests on Windows, macOS and Linux on every push, and builds all installers for `v*` tags (or when run by hand). On macOS it builds a universal binary (x86_64 + arm64); the `.dmg` is signed and notarized when the `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID` secrets are set, and unsigned otherwise. On Windows the C runtime is linked statically (`.cargo/config.toml`), so the app needs no Visual C++ redistributable.
 
 ## Profiles
 
@@ -121,7 +144,7 @@ A profile is a JSON file (`*.ffprofile.json`). Its main fields:
 
 See [`profiles/share-720p-h264.ffprofile.json`](profiles/share-720p-h264.ffprofile.json) for a complete example.
 
-Built-in defaults: `share-720p-h264` and `small-720p-hevc`.
+Built-in defaults: `share-720p-h264`, `small-720p-hevc`, `smallest-720p-av1` and `screen-recording`. `video.keyframeSec` sets a keyframe interval in seconds (the screen-recording profile uses 10).
 
 Profiles are loaded at runtime:
 
@@ -152,17 +175,21 @@ All of these are in the app-data folder (`%APPDATA%\ffui` on Windows):
 | Path | Contents |
 | --- | --- |
 | `capabilities.json` | Detection cache. It's refreshed when the FFmpeg path, version or modification time changes, or after 7 days. |
+| `settings.json` | Desktop app settings (output folder, naming, concurrency, theme, chosen FFmpeg) |
+| `queue.json` | The desktop app's queue. An unreadable file is renamed to `queue.bad.json` and the app starts with an empty queue. |
 | `profiles/` | Modified and user profiles |
-| `logs/` | Full FFmpeg output for each job. Logs older than 30 days are deleted. |
+| `logs/` | Full FFmpeg output for each job (`<id>.log` for queue jobs). Logs older than 30 days are deleted. |
 
 ## Project layout
 
 ```
-ffui-core/   library: locator, capabilities, probe, resolver, encoders, runner, verify, profiles
+ffui-core/   library: locator, capabilities, diagnostics, probe, resolver, encoders, runner, verify,
+             profiles, queue, thumbnail, settings
 ffui-cli/    command-line front end (M1 test harness)
-ffui-app/    Slint desktop app (M2, in progress; currently a spike)
+ffui-app/    Slint desktop app
   build.rs    compiles ui/*.slint with the per-OS widget style
-  ui/         Slint markup
+  ui/         Slint markup, one file per screen
+  assets/     app icon
 profiles/    factory default profiles (embedded at build time)
 SPEC.md      product and technical specification
 ```
@@ -180,13 +207,14 @@ The integration tests:
 - run a full probe → plan → encode → verify cycle
 - check that pause, resume and cancel work
 - check that verification reports an output with audio cut short
+- run a batch through the queue (unique output names, skip, failure), and check that pause, reorder, cancel, retry and restart after closing work
 
 ## Roadmap
 
 | Milestone | Scope |
 | --- | --- |
 | **M1** (done) | Core and CLI |
-| **M2** (current) | Slint desktop app: queue that survives restarts, file details, Capabilities screen, installers |
+| **M2** (done on Windows; macOS/Linux pending a CI run) | Slint desktop app: queue that survives restarts, file details, Profiles, Capabilities and Settings screens, installers |
 | **M3** | Improvement profiles: deinterlace, denoise, loudnorm, stabilize, HDR→SDR, black-frame trim, aspect fix, preview |
 | **M4** | Profile editor, import and export. v1 ships here |
 | **M5** | Auto-update, notifications, tray icon |

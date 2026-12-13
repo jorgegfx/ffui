@@ -1,0 +1,112 @@
+// File detail drawer: media info, streams, the resolved plan, the exact command
+// (copyable) and per-file overrides.
+import { Button, ComboBox, ScrollView, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Bridge } from "bridge.slint";
+import { Colors, KeyValueRow, SectionTitle } from "widgets.slint";
+
+export component DetailPanel inherits Rectangle {
+    border-width: 1px;
+    border-radius: 6px;
+    border-color: Colors.border;
+    background: Palette.background;
+
+    property <bool> copied;
+
+    VerticalBox {
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: Bridge.detail.name; font-size: 15px; font-weight: 700; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+            Text { text: Bridge.detail.state; color: Colors.for-state(Bridge.detail.state); vertical-alignment: center; }
+            Button { text: "Close"; clicked => { Bridge.select(-1); } }
+        }
+
+        sv := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: sv.visible-width;
+                spacing: 6px;
+                alignment: start;
+                padding-right: 12px;
+
+                Text { text: Bridge.detail.path; color: Colors.muted; font-size: 11px; wrap: word-wrap; min-width: 0; }
+
+                if Bridge.detail.result.length > 0: SectionTitle { text: "Result"; }
+                for kv in Bridge.detail.result: KeyValueRow { key: kv.key; value: kv.value; }
+
+                if Bridge.detail.plan-title != "": SectionTitle { text: "Plan"; }
+                if Bridge.detail.plan-title != "": Text { text: Bridge.detail.plan-title; wrap: word-wrap; min-width: 0; }
+                for r in Bridge.detail.reasons: Text { text: "• " + r; wrap: word-wrap; font-size: 12px; min-width: 0; }
+                for w in Bridge.detail.warnings: Text { text: "⚠ " + w; color: Colors.warn; wrap: word-wrap; font-size: 12px; min-width: 0; }
+
+                SectionTitle { text: "This file only"; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Profile"; width: 80px; vertical-alignment: center; }
+                    ComboBox {
+                        model: Bridge.profile-names;
+                        current-index <=> Bridge.detail-profile-index;
+                        enabled: Bridge.detail.can-override;
+                        selected => { Bridge.set-profile(Bridge.detail.id, self.current-index); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Quality"; width: 80px; vertical-alignment: center; }
+                    ComboBox {
+                        model: Bridge.quality-choices;
+                        current-index <=> Bridge.detail-quality-index;
+                        enabled: Bridge.detail.can-override;
+                        selected => { Bridge.set-overrides(Bridge.detail.id, Bridge.detail-quality-index, Bridge.detail-resolution-index); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Resolution"; width: 80px; vertical-alignment: center; }
+                    ComboBox {
+                        model: Bridge.resolution-choices;
+                        current-index <=> Bridge.detail-resolution-index;
+                        enabled: Bridge.detail.can-override;
+                        selected => { Bridge.set-overrides(Bridge.detail.id, Bridge.detail-quality-index, Bridge.detail-resolution-index); }
+                    }
+                }
+                if !Bridge.detail.can-override: Text {
+                    text: "Profile and overrides can be changed until the file starts encoding (or after it failed or was cancelled; then Retry).";
+                    color: Colors.muted;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                    min-width: 0;
+                }
+
+                if Bridge.detail.command != "": VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        SectionTitle { text: "Command"; vertical-alignment: center; horizontal-stretch: 1; }
+                        Button {
+                            text: copied ? "Copied" : "Copy";
+                            clicked => {
+                                cmd.select-all();
+                                cmd.copy();
+                                cmd.clear-selection();
+                                copied = true;
+                            }
+                        }
+                    }
+                    cmd := TextEdit {
+                        text: Bridge.detail.command;
+                        read-only: true;
+                        wrap: word-wrap;
+                        font-size: 11px;
+                        height: 140px;
+                        changed text => { copied = false; }
+                    }
+                }
+
+                if Bridge.detail.general.length > 0: SectionTitle { text: "File"; }
+                for kv in Bridge.detail.general: KeyValueRow { key: kv.key; value: kv.value; }
+
+                if Bridge.detail.streams.length > 0: SectionTitle { text: "Streams"; }
+                for s in Bridge.detail.streams: KeyValueRow { key: s.kind; value: s.text; }
+            }
+        }
+    }
+}

@@ -1,0 +1,52 @@
+{
+  "id": "screen-recording",
+  "name": "Screen recording",
+  "category": "compress",
+  "schemaVersion": 1,
+  "video": {
+    "codecs": [
+      "h264"
+    ],
+    "backends": [
+      "nvenc",
+      "qsv",
+      "videotoolbox",
+      "amf",
+      "vaapi",
+      "software"
+    ],
+    "quality": 65,
+    "bitDepth": 8,
+    "speed": "balanced",
+    "keyframeSec": 10
+  },
+  "limits": {
+    "maxShortSide": 720,
+    "maxLongSide": null,
+    "maxFps": 30,
+    "maxVideoBitrateK": null,
+    "maxFileSizeMB": null,
+    "allowUpscale": false,
+    "maxBitrateRatio": 0.7,
+    "minVideoBitrateK": 700
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateK": 96,
+    "maxChannels": 1,
+    "maxTracks": 1,
+    "copyIfWithin": true,
+    "loudnorm": false
+  },
+  "subtitles": "drop-image-based",
+  "container": {
+    "format": "mp4",
+    "faststart": true
+  },
+  "steps": [],
+  "skipIf": {
+    "withinAllLimits": true
+  },
+  "discardIfNotSmaller": true,
+  "extraArgs": []
+}

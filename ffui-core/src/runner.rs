@@ -379,12 +379,56 @@ pub fn explain_error(stderr: &str) -> Option<&'static str> {
 /// `{name}.{profileSlug}.{ext}` in `out_dir` (default: next to the input), with `-1`,
 /// `-2`, … when the name is taken.
 pub fn output_path(input: &Path, out_dir: Option<&Path>, profile_slug: &str, ext: &str) -> PathBuf {
-    let dir = out_dir.map(Path::to_path_buf).or_else(|| input.parent().map(Path::to_path_buf)).unwrap_or_default();
+    output_path_avoiding(input, out_dir, DEFAULT_TEMPLATE, profile_slug, ext, |_| false)
+}
+
+/// Default output file name.
+pub const DEFAULT_TEMPLATE: &str = "{name}.{profileSlug}.{ext}";
+
+/// File name from a naming template: `{name}` = input file name without extension,
+/// `{profileSlug}` (or `{profile}`) = profile id, `{ext}` = container extension.
+pub fn render_name(template: &str, input: &Path, profile_slug: &str, ext: &str) -> String {
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
-    let mut out = dir.join(format!("{stem}.{profile_slug}.{ext}"));
+    template
+        .replace("{name}", &stem)
+        .replace("{profileSlug}", profile_slug)
+        .replace("{profile}", profile_slug)
+        .replace("{ext}", ext)
+}
+
+/// Why a naming template can't be used, if it can't.
+pub fn template_problem(template: &str) -> Option<&'static str> {
+    if !template.contains("{name}") {
+        Some("must contain {name}")
+    } else if !template.ends_with(".{ext}") {
+        Some("must end with .{ext}")
+    } else if template.contains(['/', '\\']) {
+        Some("must be a file name, not a path")
+    } else {
+        None
+    }
+}
+
+/// `output_path` with a naming template (invalid templates fall back to the default),
+/// also treating a name as taken when `taken` says so (e.g. outputs of jobs still
+/// running, which may not exist on disk yet). Collisions add `-1`, `-2`, … before the
+/// extension.
+pub fn output_path_avoiding(
+    input: &Path,
+    out_dir: Option<&Path>,
+    template: &str,
+    profile_slug: &str,
+    ext: &str,
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    let template = if template_problem(template).is_none() { template } else { DEFAULT_TEMPLATE };
+    let dir = out_dir.map(Path::to_path_buf).or_else(|| input.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let name = render_name(template, input, profile_slug, ext);
+    let base = name.strip_suffix(&format!(".{ext}")).unwrap_or(&name).to_string();
+    let mut out = dir.join(&name);
     let mut n = 1;
-    while out.exists() || out == input {
-        out = dir.join(format!("{stem}.{profile_slug}-{n}.{ext}"));
+    while out.exists() || out == input || taken(&out) {
+        out = dir.join(format!("{base}-{n}.{ext}"));
         n += 1;
     }
     out
@@ -528,6 +572,23 @@ mod tests {
         assert_eq!(partial_path(&first), dir.join("clip one.share-720p-h264.partial.mp4"));
         let other = std::env::temp_dir().join("elsewhere");
         assert_eq!(output_path(&input, Some(&other), "p", "mkv"), other.join("clip one.p.mkv"));
+        let custom = output_path_avoiding(&input, None, "small_{name}.{ext}", "p", "mp4", |_| false);
+        assert_eq!(custom, dir.join("small_clip one.mp4"));
+        std::fs::write(&custom, b"x").unwrap();
+        let taken = dir.join("small_clip one-1.mp4");
+        let next = output_path_avoiding(&input, None, "small_{name}.{ext}", "p", "mp4", |p| p == taken);
+        assert_eq!(next, dir.join("small_clip one-2.mp4"));
+        let bad = output_path_avoiding(&input, None, "no-name.{ext}", "p", "mp4", |_| false);
+        assert_eq!(bad, dir.join("clip one.p.mp4"), "invalid template falls back to the default");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn templates_are_checked() {
+        assert_eq!(template_problem(DEFAULT_TEMPLATE), None);
+        assert_eq!(template_problem("{name}.{profile}.{ext}"), None);
+        assert!(template_problem("{profile}.{ext}").is_some());
+        assert!(template_problem("{name}.mp4").is_some());
+        assert!(template_problem("out/{name}.{ext}").is_some());
     }
 }

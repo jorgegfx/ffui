@@ -1,0 +1,161 @@
+// Queue (home): drop zone, one row per file, and the File detail drawer.
+import { Button, ComboBox, ProgressIndicator, ScrollView, HorizontalBox, VerticalBox, Palette } from "std-widgets.slint";
+import { Bridge, FileRow } from "bridge.slint";
+import { ChipRow, Colors } from "widgets.slint";
+import { DetailPanel } from "detail.slint";
+
+component FileRowView inherits Rectangle {
+    in property <FileRow> f;
+    in property <int> index;
+    in property <int> count;
+    property <bool> active: f.state == "running" || f.state == "paused" || f.state == "cancelling";
+    property <bool> selected: Bridge.selected-id == f.id;
+
+    border-width: selected ? 2px : 1px;
+    border-radius: 6px;
+    border-color: selected ? Palette.accent-background : Colors.border;
+    background: ta.has-hover && !selected ? Palette.alternate-background.with-alpha(0.5) : transparent;
+
+    ta := TouchArea {
+        clicked => { Bridge.select(f.id); }
+    }
+
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 10px;
+
+        Rectangle {
+            width: 128px;
+            height: 72px;
+            border-radius: 4px;
+            background: #0002;
+            clip: true;
+            if f.has-thumb: Image { source: f.thumb; width: parent.width; height: parent.height; image-fit: contain; }
+            if !f.has-thumb: Text { text: f.state == "probing" ? "…" : "no preview"; color: Colors.muted; font-size: 11px; }
+        }
+
+        VerticalLayout {
+            spacing: 3px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: f.name; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                Text { text: f.state; vertical-alignment: center; color: Colors.for-state(f.state); }
+            }
+            if f.info != "": Text { text: f.info; color: Colors.muted; font-size: 12px; overflow: elide; }
+            if f.plan-line != "": Text { text: f.plan-line; font-size: 12px; overflow: elide; }
+            if f.chips.length > 0: ChipRow { chips: f.chips; }
+            if f.state == "running" || f.state == "paused": ProgressIndicator { progress: f.percent / 100; }
+            Text { text: f.status; wrap: word-wrap; font-size: 12px; min-width: 0; }
+            if f.output != "": Text { text: "→ " + f.output; color: Colors.muted; font-size: 11px; overflow: elide; }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+            alignment: start;
+            width: 190px;
+            Text { text: f.profile; font-size: 12px; overflow: elide; horizontal-alignment: right; }
+            HorizontalLayout {
+                spacing: 4px;
+                if f.state == "running" || f.state == "paused": Button {
+                    text: f.state == "paused" ? "Resume" : "Pause";
+                    clicked => { Bridge.pause-or-resume(f.id); }
+                }
+                if f.state == "running" || f.state == "paused" || f.state == "waiting" || f.state == "probing": Button {
+                    text: "Cancel";
+                    clicked => { Bridge.cancel(f.id); }
+                }
+                if f.state == "failed" || f.state == "cancelled": Button {
+                    text: "Retry";
+                    clicked => { Bridge.retry(f.id); }
+                }
+                if f.state == "done": Button {
+                    text: "Show";
+                    clicked => { Bridge.show-output(f.id); }
+                }
+                if !active: Button {
+                    text: "Remove";
+                    clicked => { Bridge.remove(f.id); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                Button { text: "▲"; enabled: index > 0; clicked => { Bridge.move-item(f.id, -1); } }
+                Button { text: "▼"; enabled: index < count - 1; clicked => { Bridge.move-item(f.id, 1); } }
+                if f.has-log: Button { text: "Log"; clicked => { Bridge.open-log(f.id); } }
+            }
+        }
+    }
+}
+
+export component QueueScreen inherits Rectangle {
+    VerticalBox {
+        padding: 0;
+        HorizontalBox {
+            padding: 0;
+            Button { text: "Add files…"; primary: true; clicked => { Bridge.add-files(); } }
+            Button { text: "Add folder…"; clicked => { Bridge.add-folder(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Clear finished"; clicked => { Bridge.clear-finished(); } }
+        }
+        HorizontalBox {
+            padding: 0;
+            Text { text: "Profile for new files:"; vertical-alignment: center; }
+            ComboBox {
+                model: Bridge.profile-names;
+                current-index <=> Bridge.default-profile-index;
+                selected => { Bridge.set-default-profile(self.current-index); }
+            }
+            Button { text: "Apply to all"; clicked => { Bridge.apply-profile-to-all(Bridge.default-profile-index); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        Rectangle {
+            min-height: 48px;
+            border-width: 2px;
+            border-radius: 6px;
+            border-color: Bridge.hovering ? Colors.info : Colors.muted;
+            background: Bridge.hovering ? Colors.info.with-alpha(0.13) : transparent;
+            Text {
+                text: Bridge.hovering ? "Release to add" : "Drop video files or folders here. Files start as soon as they're planned.";
+                color: Colors.muted;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                min-width: 0;
+            }
+        }
+
+        if Bridge.files.length == 0: Text {
+            text: "The queue is empty.";
+            color: Colors.muted;
+            horizontal-alignment: center;
+            vertical-stretch: 1;
+        }
+
+        if Bridge.files.length > 0: sv := ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: sv.visible-width;
+                alignment: start;
+                spacing: 8px;
+                for f[i] in Bridge.files: FileRowView { f: f; index: i; count: Bridge.files.length; }
+            }
+        }
+
+        Text {
+            text: "Space pause/resume · Delete remove · ↑/↓ select · Esc close details";
+            color: Colors.muted;
+            font-size: 11px;
+        }
+    }
+
+    // Drawer over the right side of the list, so it fits at any window width.
+    if Bridge.has-detail: DetailPanel {
+        width: min(440px, parent.width - 40px);
+        height: parent.height;
+        x: parent.width - self.width;
+        y: 0;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #0007;
+    }
+}

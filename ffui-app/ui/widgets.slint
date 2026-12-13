@@ -1,0 +1,83 @@
+// Small shared widgets.
+import { Palette } from "std-widgets.slint";
+import { Chip } from "bridge.slint";
+
+export global Colors {
+    out property <color> ok: #16a34a;
+    out property <color> warn: #d97706;
+    out property <color> error: #dc2626;
+    out property <color> info: #3b82f6;
+    out property <color> muted: #888;
+    out property <color> border: #8884;
+
+    public pure function for-kind(kind: string) -> color {
+        return kind == "ok" ? ok : kind == "warn" ? warn : kind == "error" ? error : kind == "info" ? info : muted;
+    }
+
+    public pure function for-state(state: string) -> color {
+        return state == "failed" ? error
+            : state == "done" ? ok
+            : state == "running" || state == "paused" ? info
+            : state == "kept" || state == "cancelled" ? warn
+            : muted;
+    }
+}
+
+// A rounded label: fallbacks, skips, warnings, badges.
+export component ChipView inherits Rectangle {
+    in property <Chip> chip;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: Colors.for-kind(chip.kind);
+    background: Colors.for-kind(chip.kind).with-alpha(0.12);
+    height: 20px;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: chip.text;
+            font-size: 11px;
+            vertical-alignment: center;
+            color: Colors.for-kind(chip.kind);
+            overflow: elide;
+        }
+    }
+}
+
+// Flowing row of chips (wraps by measuring is not available; elides instead).
+export component ChipRow inherits HorizontalLayout {
+    in property <[Chip]> chips;
+    spacing: 4px;
+    alignment: start;
+    for c in chips: ChipView { chip: c; }
+}
+
+export component SectionTitle inherits Text {
+    font-size: 15px;
+    font-weight: 700;
+}
+
+// "key    value" rows.
+export component KeyValueRow inherits HorizontalLayout {
+    in property <string> key;
+    in property <string> value;
+    spacing: 8px;
+    Text { text: key; color: Colors.muted; width: 130px; vertical-alignment: top; }
+    // min-width 0: long paths (one "word") wrap instead of widening the layout.
+    Text { text: value; wrap: word-wrap; horizontal-stretch: 1; min-width: 0; }
+}
+
+// Sidebar entry.
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 34px;
+    border-radius: 6px;
+    background: active ? Palette.accent-background.with-alpha(0.25) : ta.has-hover ? Palette.alternate-background : transparent;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        Text { text: root.text; vertical-alignment: center; font-weight: root.active ? 700 : 400; }
+    }
+}

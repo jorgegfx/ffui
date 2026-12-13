@@ -1,0 +1,120 @@
+// Capabilities: FFmpeg binary and build, codec × backend matrix, filters per
+// improvement step, and a copyable diagnostics report.
+import { Button, ScrollView, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Bridge, CapCell } from "bridge.slint";
+import { Colors, KeyValueRow, SectionTitle } from "widgets.slint";
+
+component Cell inherits Rectangle {
+    in property <CapCell> cell;
+    in property <length> w;
+    width: w;
+    height: 34px;
+    border-width: 1px;
+    border-color: Colors.border;
+    background: cell.status == "works" ? Colors.ok.with-alpha(0.12)
+        : cell.status == "failed" ? Colors.warn.with-alpha(0.12)
+        : transparent;
+    ta := TouchArea { }
+    VerticalLayout {
+        alignment: center;
+        Text {
+            text: cell.status == "works" ? "✅ " + cell.text
+                : cell.status == "failed" ? "⚠️ " + cell.text
+                : cell.status == "untested" ? "? " + cell.text
+                : "—";
+            horizontal-alignment: center;
+            font-size: 11px;
+            overflow: elide;
+            color: cell.status == "absent" ? Colors.muted : Palette.foreground;
+        }
+    }
+    if ta.has-hover && cell.tooltip != "": Rectangle {
+        x: 0;
+        y: parent.height;
+        z: 10;
+        width: max(220px, parent.width);
+        height: tip.preferred-height + 8px;
+        background: Palette.alternate-background;
+        border-width: 1px;
+        border-color: Colors.border;
+        border-radius: 4px;
+        tip := Text { x: 4px; y: 4px; width: parent.width - 8px; text: cell.tooltip; wrap: word-wrap; font-size: 11px; }
+    }
+}
+
+export component CapabilitiesScreen inherits VerticalBox {
+    property <length> cell-width: 110px;
+    property <bool> copied;
+
+    HorizontalLayout {
+        spacing: 8px;
+        SectionTitle { text: "Capabilities"; vertical-alignment: center; horizontal-stretch: 1; }
+        if Bridge.detecting: Text { text: "Detecting… (hardware encoders are tested with a 1-second encode)"; color: Colors.info; vertical-alignment: center; }
+        Button { text: "Re-detect"; enabled: !Bridge.detecting; clicked => { Bridge.redetect(); } }
+        Button { text: "Choose FFmpeg…"; clicked => { Bridge.choose-ffmpeg(); } }
+        Button { text: "Find automatically"; clicked => { Bridge.use-auto-ffmpeg(); } }
+    }
+
+    sv := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: max(sv.visible-width, self.min-width);
+            spacing: 6px;
+            alignment: start;
+            padding-right: 12px;
+
+            for kv in Bridge.ffmpeg-info: KeyValueRow { key: kv.key; value: kv.value; }
+            KeyValueRow { key: "Build flags"; value: Bridge.configure-flags; }
+
+            SectionTitle { text: "Video encoders"; }
+            Text {
+                text: "✅ works   ⚠️ listed but its test encode failed   ? listed, not tested   — not in this build. Hover a cell for details.";
+                color: Colors.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                Rectangle { width: 70px; }
+                for b in Bridge.backends: Text { text: b; width: cell-width; horizontal-alignment: center; font-weight: 700; }
+            }
+            for row in Bridge.matrix: HorizontalLayout {
+                alignment: start;
+                Text { text: row.codec; width: 70px; vertical-alignment: center; font-weight: 700; }
+                for c in row.cells: Cell { cell: c; w: cell-width; }
+            }
+
+            SectionTitle { text: "Improvement filters"; }
+            Text { text: "Used by the improvement profiles (M3)."; color: Colors.muted; font-size: 11px; }
+            for s in Bridge.steps: HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: s.status == "available" ? "✅" : s.status == "fallback" ? "⚠️" : "❌";
+                    width: 24px;
+                }
+                Text { text: s.name; width: 180px; }
+                Text { text: s.detail; color: Colors.muted; wrap: word-wrap; horizontal-stretch: 1; }
+            }
+
+            HorizontalLayout {
+                SectionTitle { text: "Diagnostics report"; horizontal-stretch: 1; vertical-alignment: center; }
+                Button {
+                    text: copied ? "Copied" : "Copy report";
+                    clicked => {
+                        report.select-all();
+                        report.copy();
+                        report.clear-selection();
+                        copied = true;
+                    }
+                }
+            }
+            report := TextEdit {
+                text: Bridge.report;
+                read-only: true;
+                font-size: 11px;
+                height: 220px;
+                changed text => { copied = false; }
+            }
+        }
+    }
+}

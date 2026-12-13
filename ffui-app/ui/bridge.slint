@@ -1,0 +1,165 @@
+// Data and callbacks shared by every screen. Rust fills the properties and handles the
+// callbacks (see src/main.rs); screens only read and call this global.
+
+export struct Chip {
+    text: string,
+    // info | warn | error | ok
+    kind: string,
+}
+
+export struct KeyValue {
+    key: string,
+    value: string,
+}
+
+export struct FileRow {
+    // Queue item id (stable across reorder/remove).
+    id: int,
+    name: string,
+    // probing | waiting | running | paused | cancelling | done | kept | skipped | failed | cancelled
+    state: string,
+    percent: float,
+    // Plan summary, live progress, or the result.
+    status: string,
+    // Where the encoded file is (or will be) written.
+    output: string,
+    // Profile name (or id if it no longer exists).
+    profile: string,
+    thumb: image,
+    has-thumb: bool,
+    // "0:42 · 1920×1080 · h264 · 30 fps · 52.1 MB"
+    info: string,
+    // "h264_nvenc → ~12–20 MB"
+    plan-line: string,
+    chips: [Chip],
+    has-log: bool,
+}
+
+export struct StreamRow {
+    kind: string,
+    text: string,
+}
+
+export struct FileDetail {
+    id: int,
+    name: string,
+    path: string,
+    state: string,
+    general: [KeyValue],
+    streams: [StreamRow],
+    // "Encode with h264_nvenc" etc.; empty when there is no plan yet.
+    plan-title: string,
+    reasons: [string],
+    warnings: [string],
+    command: string,
+    result: [KeyValue],
+    can-override: bool,
+}
+
+export struct CapCell {
+    text: string,
+    // works | failed | untested | absent
+    status: string,
+    tooltip: string,
+}
+
+export struct CapRow {
+    codec: string,
+    cells: [CapCell],
+}
+
+export struct StepRow {
+    name: string,
+    // available | fallback | missing
+    status: string,
+    detail: string,
+}
+
+export struct ProfileRow {
+    id: string,
+    name: string,
+    category: string,
+    // "default" | "default (modified)" | "user"
+    source: string,
+    // ready | fallback | none | unknown
+    badge: string,
+    badge-text: string,
+    summary: string,
+    is-default: bool,
+}
+
+export global Bridge {
+    // --- shared -------------------------------------------------------------
+    in property <string> notice;
+    in property <string> ffmpeg-line;
+    in property <[string]> profile-names;
+    in-out property <int> default-profile-index;
+    callback dismiss-notice();
+    callback set-default-profile(int);
+
+    // --- queue ----------------------------------------------------------------
+    in property <[FileRow]> files;
+    in property <bool> hovering;
+    in-out property <int> selected-id: -1;
+    callback add-files();
+    callback add-folder();
+    callback clear-finished();
+    callback apply-profile-to-all(int);
+    callback set-profile(int, int);
+    callback pause-or-resume(int);
+    callback cancel(int);
+    callback retry(int);
+    callback remove(int);
+    callback move-item(int, int);
+    callback show-output(int);
+    callback open-log(int);
+    callback select(int);
+
+    // --- file detail ------------------------------------------------------------
+    in property <bool> has-detail;
+    in property <FileDetail> detail;
+    in property <[string]> quality-choices;
+    in property <[string]> resolution-choices;
+    // Two-way with the drawer's combo boxes (set by Rust when a file is selected).
+    in-out property <int> detail-profile-index;
+    in-out property <int> detail-quality-index;
+    in-out property <int> detail-resolution-index;
+    callback set-overrides(int, int, int);
+
+    // --- capabilities -----------------------------------------------------------
+    in property <bool> detecting;
+    in property <[KeyValue]> ffmpeg-info;
+    in property <string> configure-flags;
+    in property <[string]> backends;
+    in property <[CapRow]> matrix;
+    in property <[StepRow]> steps;
+    in property <string> report;
+    callback redetect();
+    callback choose-ffmpeg();
+    callback use-auto-ffmpeg();
+
+    // --- profiles ---------------------------------------------------------------
+    in property <[ProfileRow]> compress-profiles;
+    in property <[ProfileRow]> improve-profiles;
+    in property <string> profiles-dir;
+    in property <[string]> profile-problems;
+    callback set-default-profile-id(string);
+    callback open-profiles-folder();
+    callback reload-profiles();
+
+    // --- settings ---------------------------------------------------------------
+    in-out property <string> output-dir;
+    in-out property <string> naming-template;
+    in-out property <int> sw-limit;
+    in-out property <int> hw-limit;
+    in-out property <int> theme-index;
+    in property <string> settings-problems;
+    in property <bool> settings-saved;
+    in property <string> app-version;
+    in property <string> data-dir;
+    callback choose-output-dir();
+    callback clear-output-dir();
+    callback apply-settings();
+    callback reset-settings();
+    callback open-data-dir();
+}

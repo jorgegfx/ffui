@@ -1,0 +1,73 @@
+// Profiles: every profile grouped by Compress / Improve, with a capability badge.
+// Editing, import and export arrive with M4; for now the folder can be opened and
+// reloaded after editing the JSON files.
+import { Button, ScrollView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Bridge, ProfileRow } from "bridge.slint";
+import { Colors, SectionTitle } from "widgets.slint";
+
+component ProfileView inherits Rectangle {
+    in property <ProfileRow> p;
+    border-width: 1px;
+    border-radius: 6px;
+    border-color: Colors.border;
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 10px;
+        Text {
+            text: p.badge == "ready" ? "✅" : p.badge == "fallback" ? "⚠️" : p.badge == "none" ? "❌" : "…";
+            vertical-alignment: center;
+            width: 24px;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: p.name; font-weight: 700; }
+                Text { text: p.source; color: Colors.muted; font-size: 11px; vertical-alignment: center; }
+                if p.is-default: Text { text: "default for new files"; color: Colors.info; font-size: 11px; vertical-alignment: center; }
+            }
+            Text { text: p.summary; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+            Text {
+                text: p.badge-text;
+                font-size: 12px;
+                wrap: word-wrap;
+                color: p.badge == "none" ? Colors.error : p.badge == "fallback" ? Colors.warn : Colors.muted;
+            }
+        }
+        if !p.is-default: Button {
+            text: "Use for new files";
+            clicked => { Bridge.set-default-profile-id(p.id); }
+        }
+    }
+}
+
+export component ProfilesScreen inherits VerticalBox {
+    HorizontalLayout {
+        spacing: 8px;
+        SectionTitle { text: "Profiles"; vertical-alignment: center; horizontal-stretch: 1; }
+        Button { text: "Open profiles folder"; clicked => { Bridge.open-profiles-folder(); } }
+        Button { text: "Reload"; clicked => { Bridge.reload-profiles(); } }
+    }
+    Text {
+        text: "Profiles are read from " + Bridge.profiles-dir + " on top of the built-in defaults. A file with a default's id replaces it. The profile editor arrives in M4.";
+        color: Colors.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    for problem in Bridge.profile-problems: Text { text: "⚠ " + problem; color: Colors.warn; wrap: word-wrap; }
+    sv := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: sv.visible-width;
+            spacing: 6px;
+            alignment: start;
+            padding-right: 12px;
+            SectionTitle { text: "Compress"; }
+            for p in Bridge.compress-profiles: ProfileView { p: p; }
+            if Bridge.improve-profiles.length > 0: SectionTitle { text: "Improve"; }
+            for p in Bridge.improve-profiles: ProfileView { p: p; }
+        }
+    }
+}

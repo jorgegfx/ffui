@@ -57,6 +57,9 @@ pub struct VideoSettings {
     /// "fast" | "balanced" | "small"
     #[serde(default = "default_speed")]
     pub speed: String,
+    /// Keyframe interval in seconds (`-g`); `None` keeps the encoder default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyframe_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,6 +135,8 @@ fn default_channels() -> u32 { 2 }
 const BUILT_IN_JSON: &[&str] = &[
     include_str!("../../profiles/share-720p-h264.ffprofile.json"),
     include_str!("../../profiles/small-720p-hevc.ffprofile.json"),
+    include_str!("../../profiles/smallest-720p-av1.ffprofile.json"),
+    include_str!("../../profiles/screen-recording.ffprofile.json"),
 ];
 
 /// File extension of profile files.
@@ -398,6 +403,9 @@ pub fn validate(p: &Profile) -> Result<(), ProfileError> {
         && !(0.05..=1.0).contains(&r)
     {
         return bad("limits.maxBitrateRatio must be between 0.05 and 1.0");
+    }
+    if p.video.keyframe_sec.is_some_and(|k| !(0.1..=60.0).contains(&k)) {
+        return bad("video.keyframeSec must be between 0.1 and 60");
     }
     if !["fast", "balanced", "small"].contains(&p.video.speed.as_str()) {
         return bad("video.speed must be fast, balanced or small");

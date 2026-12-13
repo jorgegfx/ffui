@@ -1,0 +1,50 @@
+{
+  "id": "smallest-720p-av1",
+  "name": "Smallest — 720p AV1",
+  "category": "compress",
+  "schemaVersion": 1,
+  "video": {
+    "codecs": [
+      "av1"
+    ],
+    "backends": [
+      "nvenc",
+      "qsv",
+      "amf",
+      "vaapi",
+      "software"
+    ],
+    "quality": 60,
+    "bitDepth": 8,
+    "speed": "balanced"
+  },
+  "limits": {
+    "maxShortSide": 720,
+    "maxLongSide": null,
+    "maxFps": 30,
+    "maxVideoBitrateK": null,
+    "maxFileSizeMB": null,
+    "allowUpscale": false,
+    "maxBitrateRatio": 0.5,
+    "minVideoBitrateK": 350
+  },
+  "audio": {
+    "codec": "opus",
+    "bitrateK": 96,
+    "maxChannels": 2,
+    "maxTracks": 1,
+    "copyIfWithin": true,
+    "loudnorm": false
+  },
+  "subtitles": "drop-image-based",
+  "container": {
+    "format": "mp4",
+    "faststart": true
+  },
+  "steps": [],
+  "skipIf": {
+    "withinAllLimits": true
+  },
+  "discardIfNotSmaller": true,
+  "extraArgs": []
+}
