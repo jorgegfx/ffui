@@ -2,11 +2,13 @@
 //! recovery after a restart. No I/O, so every rule is unit-tested without FFmpeg.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::analysis::Analysis;
 use crate::capabilities::HW_FAMILIES;
+use crate::steps::{self, Mode};
 use crate::probe::MediaInfo;
 use crate::profiles::Profile;
 use crate::resolver::Plan;
@@ -111,8 +113,8 @@ pub struct JobResult {
     pub issues: Vec<String>,
 }
 
-/// Per-file changes to its profile, set in File detail.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-file changes to its profile, set in File detail (or by a queue file).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Overrides {
     /// 0–100 instead of the profile's quality.
@@ -121,6 +123,22 @@ pub struct Overrides {
     /// Short-side limit instead of the profile's; `Some(0)` = keep the source resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_short_side: Option<u32>,
+    /// Step id → mode, instead of the profile's mode (a step the profile lacks is added).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub steps: BTreeMap<String, Mode>,
+    /// Display aspect ratio chosen in the "Looks stretched?" picker (`W:H`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dar: Option<String>,
+}
+
+/// Where a job's output goes when it shouldn't follow the app's output settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputTarget {
+    /// This exact file (a taken name still gets `-1`, `-2`, …).
+    File(PathBuf),
+    /// This folder, with the file name from the naming template.
+    Dir(PathBuf),
 }
 
 impl Overrides {
@@ -133,6 +151,19 @@ impl Overrides {
         let mut p = p.clone();
         if let Some(q) = self.quality {
             p.video.quality = q.min(100);
+        }
+        for (id, mode) in &self.steps {
+            if steps::IDS.contains(&id.as_str()) {
+                p.set_mode(id, *mode);
+            }
+        }
+        if let Some(dar) = self.target_dar.as_ref().filter(|d| steps::parse_ratio(d).is_some()) {
+            if p.mode("aspect") == Mode::Off && !self.steps.contains_key("aspect") {
+                p.set_mode("aspect", Mode::On);
+            }
+            if let Some(s) = p.steps.iter_mut().find(|s| s.id == "aspect") {
+                s.params.insert("targetDar".into(), dar.clone().into());
+            }
         }
         match self.max_short_side {
             Some(0) => {
@@ -170,8 +201,17 @@ pub struct Item {
     pub interruptions: u32,
     #[serde(default, skip_serializing_if = "Overrides::is_empty")]
     pub overrides: Overrides,
+    /// Output path or folder for this file only (from a queue file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<OutputTarget>,
     #[serde(skip)]
     pub media: Option<MediaInfo>,
+    /// Deep-analysis results gathered so far (re-read from the disk cache after a restart).
+    #[serde(skip)]
+    pub analysis: Option<Analysis>,
+    /// What the queue is doing for the item right now, e.g. "Analyzing black frames…".
+    #[serde(skip)]
+    pub activity: Option<String>,
     #[serde(skip)]
     pub thumbnail: Option<Arc<Thumbnail>>,
     #[serde(skip)]
@@ -193,7 +233,10 @@ impl Item {
             log: None,
             interruptions: 0,
             overrides: Overrides::default(),
+            target: None,
             media: None,
+            analysis: None,
+            activity: None,
             thumbnail: None,
             plan: None,
             progress: None,
@@ -312,8 +355,10 @@ mod tests {
             reasons: vec![],
             warnings: vec![],
             encoder: encoder.map(str::to_string),
+            passes: vec![],
             args: vec![],
             estimate: None,
+            out_duration_sec: 0.0,
         }
     }
 
@@ -431,13 +476,32 @@ mod tests {
     fn overrides_change_only_what_they_set() {
         let p = crate::profiles::load("share-720p-h264").unwrap();
         assert_eq!(Overrides::default().apply(&p).video.quality, p.video.quality);
-        let o = Overrides { quality: Some(80), max_short_side: Some(0) };
+        let o = Overrides { quality: Some(80), max_short_side: Some(0), ..Default::default() };
         let q = o.apply(&p);
         assert_eq!(q.video.quality, 80);
         assert_eq!(q.limits.max_short_side, None, "keep source resolution");
         assert_eq!(q.limits.max_fps, p.limits.max_fps);
         let q = Overrides { max_short_side: Some(1080), ..Default::default() }.apply(&p);
         assert_eq!(q.limits.max_short_side, Some(1080));
+    }
+
+    #[test]
+    fn step_and_aspect_overrides() {
+        let p = crate::profiles::load("share-720p-h264").unwrap();
+        let o = Overrides {
+            steps: [("denoise".to_string(), Mode::On), ("bogus".to_string(), Mode::On)].into(),
+            target_dar: Some("4:3".into()),
+            ..Default::default()
+        };
+        let q = o.apply(&p);
+        assert_eq!(q.mode("denoise"), Mode::On);
+        assert_eq!(q.mode("aspect"), Mode::On, "a picked ratio turns the aspect step on");
+        assert_eq!(q.step("aspect").unwrap().params["targetDar"], "4:3");
+        assert!(q.step("bogus").is_none(), "unknown ids are ignored");
+        crate::profiles::validate(&q).unwrap();
+        // "Looks right as it is": aspect off wins over a stale ratio.
+        let o = Overrides { steps: [("aspect".to_string(), Mode::Off)].into(), target_dar: Some("4:3".into()), ..Default::default() };
+        assert_eq!(o.apply(&p).mode("aspect"), Mode::Off);
     }
 
     #[test]

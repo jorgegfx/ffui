@@ -5,7 +5,9 @@
 //!   (and the first file's command) to stderr once all are finished, then quit.
 //! - `FFUI_TEST_SNAPSHOT=<dir>`: before quitting, save a snapshot of every screen as raw
 //!   RGBA (`<screen>-<w>x<h>.rgba`; convert with
-//!   `ffmpeg -f rawvideo -pix_fmt rgba -s <w>x<h> -i f.rgba f.png`).
+//!   `ffmpeg -f rawvideo -pix_fmt rgba -s <w>x<h> -i f.rgba f.png`). The last shot,
+//!   `detail`, shows File detail of the first file with a preview and the
+//!   "Looks stretched?" picker open.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -64,7 +66,37 @@ impl TestHook {
                 return;
             };
             let i = step / 2;
-            if i >= shots.len() {
+            if i == shots.len() {
+                // File detail with preview + picker: start both, then wait for them.
+                if step.is_multiple_of(2) {
+                    ui.set_screen(0);
+                    ui.set_theme(0);
+                    if let Some(first) = b.get_files().row_data(0) {
+                        let id = first.id as ItemId;
+                        with_app(|a| {
+                            a.select(Some(id));
+                            a.make_preview(id);
+                        });
+                    }
+                    step += 1;
+                    return;
+                }
+                if b.get_preview_state() == "working" {
+                    return;
+                }
+                if !b.get_picker_open() {
+                    if let Some(first) = b.get_files().row_data(0) {
+                        with_app(|a| a.open_picker(first.id as ItemId));
+                    }
+                    return;
+                }
+                if b.get_picker_loading() {
+                    return;
+                }
+                eprintln!("preview: {} | {}", b.get_preview_state(), b.get_preview_info().replace('\n', " | "));
+                if let Ok(buf) = ui.window().take_snapshot() {
+                    let _ = std::fs::write(dir.join(format!("detail-{}x{}.rgba", buf.width(), buf.height())), buf.as_bytes());
+                }
                 let _ = slint::quit_event_loop();
                 return;
             }

@@ -1,6 +1,6 @@
 // File detail drawer: media info, streams, the resolved plan, the exact command
 // (copyable) and per-file overrides.
-import { Button, ComboBox, ScrollView, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Button, ComboBox, ScrollView, Slider, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 import { Bridge } from "bridge.slint";
 import { Colors, KeyValueRow, SectionTitle } from "widgets.slint";
 
@@ -38,6 +38,91 @@ export component DetailPanel inherits Rectangle {
                 for r in Bridge.detail.reasons: Text { text: "• " + r; wrap: word-wrap; font-size: 12px; min-width: 0; }
                 for w in Bridge.detail.warnings: Text { text: "⚠ " + w; color: Colors.warn; wrap: word-wrap; font-size: 12px; min-width: 0; }
 
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Looks stretched?";
+                        enabled: Bridge.detail.can-override && Bridge.detail.can-preview;
+                        clicked => { Bridge.open-picker(Bridge.detail.id); }
+                    }
+                    Button {
+                        text: Bridge.preview-state == "working" ? "Making preview…" : "Preview 10 s";
+                        enabled: Bridge.detail.can-preview && Bridge.preview-state != "working";
+                        clicked => { Bridge.make-preview(Bridge.detail.id); }
+                    }
+                    Text { text: Bridge.detail.aspect-note; color: Colors.muted; font-size: 11px; vertical-alignment: center; overflow: elide; }
+                }
+
+                if Bridge.picker-open: Rectangle {
+                    border-width: 1px;
+                    border-radius: 6px;
+                    border-color: Colors.border;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        Text { text: "Which one looks right? (circles should be round, faces natural)"; wrap: word-wrap; font-size: 12px; min-width: 0; }
+                        if Bridge.picker-loading: Text { text: "Grabbing a frame…"; color: Colors.muted; }
+                        if !Bridge.picker-loading: HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            for c in [{ label: "4:3", w: 96px }, { label: "16:9", w: 128px }, { label: "As it is", w: 0px }]: VerticalLayout {
+                                spacing: 4px;
+                                Rectangle {
+                                    width: c.w > 0 ? c.w : 72px * Bridge.picker-shown-ratio;
+                                    height: 72px;
+                                    background: #000;
+                                    // Stored pixels stretched to the candidate ratio.
+                                    Image { source: Bridge.picker-still; width: parent.width; height: parent.height; image-fit: fill; }
+                                }
+                                Button {
+                                    text: c.label;
+                                    clicked => { Bridge.pick-aspect(Bridge.detail.id, c.label == "As it is" ? "" : c.label); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            Button { text: "Cancel"; clicked => { Bridge.close-picker(); } }
+                        }
+                    }
+                }
+
+                if Bridge.preview-state != "" && Bridge.preview-state != "working" && Bridge.preview-state != "ready": Text {
+                    text: Bridge.preview-state;
+                    color: Colors.error;
+                    wrap: word-wrap;
+                    font-size: 12px;
+                    min-width: 0;
+                }
+                if Bridge.preview-state == "ready": VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        SectionTitle { text: "Preview: before | after"; horizontal-stretch: 1; vertical-alignment: center; }
+                        Button { text: Bridge.preview-playing ? "Pause" : "Play"; clicked => { Bridge.preview-playing = !Bridge.preview-playing; } }
+                        Button { text: "Close"; clicked => { Bridge.close-preview(); } }
+                    }
+                    cmp := Rectangle {
+                        height: self.width * 240 / 426;
+                        background: #000;
+                        Image { source: Bridge.preview-before; width: parent.width; height: parent.height; image-fit: contain; }
+                        // The result, revealed from the right up to the wipe line.
+                        Rectangle {
+                            x: parent.width * Bridge.preview-wipe;
+                            width: parent.width * (1 - Bridge.preview-wipe);
+                            height: parent.height;
+                            clip: true;
+                            Image { x: -parent.x; source: Bridge.preview-after; width: cmp.width; height: cmp.height; image-fit: contain; }
+                        }
+                        Rectangle { x: parent.width * Bridge.preview-wipe - 1px; width: 2px; height: parent.height; background: #fffc; }
+                        TouchArea {
+                            moved => { if self.pressed { Bridge.preview-wipe = max(0, min(1, self.mouse-x / self.width)); } }
+                            pointer-event(e) => { if e.kind == PointerEventKind.down { Bridge.preview-wipe = max(0, min(1, self.mouse-x / self.width)); } }
+                        }
+                    }
+                    Slider { minimum: 0; maximum: 1; value <=> Bridge.preview-wipe; }
+                    Text { text: Bridge.preview-info; color: Colors.muted; font-size: 11px; wrap: word-wrap; min-width: 0; }
+                }
+
                 SectionTitle { text: "This file only"; }
                 HorizontalLayout {
                     spacing: 8px;
@@ -69,6 +154,19 @@ export component DetailPanel inherits Rectangle {
                         selected => { Bridge.set-overrides(Bridge.detail.id, Bridge.detail-quality-index, Bridge.detail-resolution-index); }
                     }
                 }
+                if Bridge.detail.steps.length > 0: SectionTitle { text: "Improvements (this file)"; }
+                for s in Bridge.detail.steps: HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: s.name; width: 110px; vertical-alignment: center; font-size: 12px; overflow: elide; }
+                    ComboBox {
+                        model: Bridge.step-choices;
+                        current-index: s.choice;
+                        enabled: Bridge.detail.can-override;
+                        selected => { Bridge.set-step(Bridge.detail.id, s.id, self.current-index); }
+                    }
+                    Text { text: s.profile-mode; color: Colors.muted; font-size: 11px; vertical-alignment: center; }
+                }
+
                 if !Bridge.detail.can-override: Text {
                     text: "Profile and overrides can be changed until the file starts encoding (or after it failed or was cancelled; then Retry).";
                     color: Colors.muted;

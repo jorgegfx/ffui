@@ -3,6 +3,11 @@
 //! ffmpeg writes to `<name>.partial.<ext>`; only a successful job is renamed to the final
 //! name, so a crash never leaves a half file that looks finished. Inputs are never
 //! overwritten.
+//!
+//! A job can have several passes (vidstab detection, the first pass of a two-pass
+//! encode) before the final one. All passes of a job run in a private work folder,
+//! because their work files use relative names; the folder is deleted when the job ends.
+//! Pause, resume and cancel work in any pass; progress is weighted across passes.
 
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -27,12 +32,14 @@ const STDERR_TAIL: usize = 40;
 #[derive(Debug, Clone)]
 pub struct Job {
     pub ffmpeg: PathBuf,
+    /// `Plan::passes`: run in order before `args`.
+    pub passes: Vec<Vec<String>>,
     /// `Plan::args`; must write to `partial`.
     pub args: Vec<String>,
     pub input: PathBuf,
     pub partial: PathBuf,
     pub output: PathBuf,
-    /// Media duration being written, for percent and ETA.
+    /// Length of the output (`Plan::out_duration_sec`): percent, ETA and verification.
     pub duration_sec: f64,
     pub discard_if_not_smaller: bool,
     /// Full stderr goes here when set.
@@ -58,12 +65,19 @@ pub struct Progress {
     pub speed: Option<f64>,
     pub total_size: Option<u64>,
     pub eta_sec: Option<f64>,
+    /// Pass being run (1-based) and how many there are; 1 of 1 for a single pass.
+    pub pass: u32,
+    pub passes: u32,
+    /// Encoding is over; the output is being checked and renamed.
+    pub finalizing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "type")]
 pub enum Event {
     Progress(Progress),
+    /// All passes finished; the output is being verified and renamed.
+    Finalizing,
     Paused,
     Resumed,
     /// Cancel requested; ffmpeg is being stopped.
@@ -114,72 +128,190 @@ impl JobControl {
 /// Spawn ffmpeg for `job`. Progress and state changes go to `events` (if any); the
 /// returned task resolves to the job's outcome.
 pub fn start(job: Job, events: Option<mpsc::UnboundedSender<Event>>) -> io::Result<(JobControl, JoinHandle<Outcome>)> {
-    let mut child = ff_command(&job.ffmpeg).args(&job.args).spawn()?;
-    let pid = child.id();
+    // A queue file may name an output folder that doesn't exist yet.
+    if let Some(dir) = job.partial.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let work = if job.passes.is_empty() { None } else { Some(new_work_dir()?) };
+    let passes: Vec<Vec<String>> = job.passes.iter().cloned().chain([job.args.clone()]).collect();
+    let first = match spawn_pass(&job.ffmpeg, &passes[0], work.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(w) = &work {
+                let _ = std::fs::remove_dir_all(w);
+            }
+            return Err(e);
+        }
+    };
+    let pid = first.id();
     let (tx, rx) = mpsc::unbounded_channel();
     let handle = tokio::spawn(async move {
-        let outcome = drive(&mut child, pid, &job, rx, events).await;
+        let outcome = run_passes(first, &job, &passes, work.as_deref(), rx, events).await;
         if !matches!(outcome, Outcome::Done { .. }) {
             let _ = std::fs::remove_file(&job.partial);
+        }
+        if let Some(w) = &work {
+            let _ = std::fs::remove_dir_all(w);
         }
         outcome
     });
     Ok((JobControl { tx, pid }, handle))
 }
 
-async fn drive(
-    child: &mut tokio::process::Child,
-    pid: Option<u32>,
+fn spawn_pass(ffmpeg: &Path, args: &[String], work: Option<&Path>) -> io::Result<tokio::process::Child> {
+    let mut cmd = ff_command(ffmpeg);
+    cmd.args(args);
+    if let Some(w) = work {
+        cmd.current_dir(w);
+    }
+    cmd.spawn()
+}
+
+/// Folder that holds the work folders of running jobs.
+pub fn work_root() -> PathBuf {
+    std::env::temp_dir().join("ffui-work")
+}
+
+/// A new, empty work folder for one job.
+fn new_work_dir() -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = work_root().join(format!("{}-{}-{nanos}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Delete work folders left behind by runs that crashed (older than `max_age`).
+pub fn prune_work_dirs(max_age: Duration) {
+    let Ok(rd) = std::fs::read_dir(work_root()) else { return };
+    for e in rd.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > max_age);
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// How one pass ended.
+enum PassEnd {
+    Cancelled,
+    Exited(io::Result<std::process::ExitStatus>, String),
+}
+
+async fn run_passes(
+    first: tokio::process::Child,
     job: &Job,
+    passes: &[Vec<String>],
+    work: Option<&Path>,
     mut control: mpsc::UnboundedReceiver<Control>,
     events: Option<mpsc::UnboundedSender<Event>>,
 ) -> Outcome {
+    let n = passes.len() as u32;
+    let mut child = Some(first);
+    let mut paused = false;
+    let mut control_open = true;
+    for (i, args) in passes.iter().enumerate() {
+        let mut c = match child.take() {
+            Some(c) => c,
+            None => match spawn_pass(&job.ffmpeg, args, work) {
+                Ok(c) => c,
+                Err(e) => return Outcome::Failed { message: format!("could not start ffmpeg: {e}"), stderr_tail: String::new() },
+            },
+        };
+        let pass = PassInfo { index: i as u32 + 1, count: n, args };
+        let end = drive(&mut c, &pass, job, &mut control, &mut control_open, &mut paused, &events).await;
+        match end {
+            PassEnd::Cancelled => return Outcome::Cancelled,
+            PassEnd::Exited(Ok(s), _) if s.success() => {}
+            PassEnd::Exited(Ok(s), tail) => {
+                let which = if n > 1 { format!(" (pass {} of {n})", i + 1) } else { String::new() };
+                return Outcome::Failed {
+                    message: explain_error(&tail)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("ffmpeg exited with code {}{which}", s.code().map_or("?".into(), |c| c.to_string()))),
+                    stderr_tail: tail,
+                };
+            }
+            PassEnd::Exited(Err(e), tail) => {
+                return Outcome::Failed { message: format!("waiting for ffmpeg failed: {e}"), stderr_tail: tail };
+            }
+        }
+    }
+    if let Some(tx) = &events {
+        let _ = tx.send(Event::Finalizing);
+    }
+    finish(job).await
+}
+
+struct PassInfo<'a> {
+    index: u32,
+    count: u32,
+    args: &'a [String],
+}
+
+async fn drive(
+    child: &mut tokio::process::Child,
+    pass: &PassInfo<'_>,
+    job: &Job,
+    control: &mut mpsc::UnboundedReceiver<Control>,
+    control_open: &mut bool,
+    paused: &mut bool,
+    events: &Option<mpsc::UnboundedSender<Event>>,
+) -> PassEnd {
     let send = |e: Event| {
-        if let Some(tx) = &events {
+        if let Some(tx) = events {
             let _ = tx.send(e);
         }
     };
+    let pid = child.id();
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("ff_command pipes stdout");
     let stderr = child.stderr.take().expect("ff_command pipes stderr");
-    let stderr_task = tokio::spawn(collect_stderr(stderr, job.log.clone()));
+    let header = (pass.count > 1).then(|| format!("=== pass {} of {}: ffmpeg {}", pass.index, pass.count, pass.args.join(" ")));
+    let stderr_task = tokio::spawn(collect_stderr(stderr, job.log.clone(), pass.index > 1, header));
+
+    // A pause requested at the end of the previous pass carries over.
+    if *paused
+        && let Some(pid) = pid
+    {
+        let _ = set_suspended(pid, true);
+    }
 
     let mut lines = BufReader::new(stdout).lines();
     let mut parser = ProgressParser::new(job.duration_sec);
-    let mut paused = false;
     let mut cancelled = false;
-    let mut control_open = true;
 
     loop {
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(l)) => {
                     if let Some(p) = parser.feed(&l) {
-                        send(Event::Progress(p));
+                        send(Event::Progress(across_passes(p, pass.index, pass.count, job.duration_sec)));
                     }
                 }
                 _ => break, // stdout closed: ffmpeg is exiting
             },
-            c = control.recv(), if control_open => match c {
-                None => control_open = false,
-                Some(Control::Pause) if !paused => {
+            c = control.recv(), if *control_open => match c {
+                None => *control_open = false,
+                Some(Control::Pause) if !*paused => {
                     if let Some(pid) = pid
                         && set_suspended(pid, true).is_ok() {
-                            paused = true;
+                            *paused = true;
                             send(Event::Paused);
                         }
                 }
-                Some(Control::Resume) if paused => {
+                Some(Control::Resume) if *paused => {
                     if let Some(pid) = pid {
                         let _ = set_suspended(pid, false);
                     }
-                    paused = false;
+                    *paused = false;
                     send(Event::Resumed);
                 }
                 Some(Control::Cancel) => {
                     cancelled = true;
                     send(Event::Cancelling);
-                    if paused
+                    if *paused
                         && let Some(pid) = pid {
                             let _ = set_suspended(pid, false);
                         }
@@ -199,20 +331,22 @@ async fn drive(
         child.wait().await
     };
     let tail = stderr_task.await.unwrap_or_default();
+    if cancelled { PassEnd::Cancelled } else { PassEnd::Exited(status, tail) }
+}
 
-    if cancelled {
-        return Outcome::Cancelled;
+/// One pass's progress as progress of the whole job: each pass counts equally, and the
+/// ETA adds the passes still to come at the current speed.
+pub fn across_passes(mut p: Progress, pass: u32, passes: u32, duration_sec: f64) -> Progress {
+    let n = passes.max(1) as f64;
+    p.percent = (((pass.max(1) - 1) as f64 * 100.0 + p.percent) / n).clamp(0.0, 100.0);
+    if let (Some(eta), Some(speed)) = (p.eta_sec, p.speed)
+        && speed > 0.0
+    {
+        p.eta_sec = Some(eta + (passes.saturating_sub(pass)) as f64 * duration_sec / speed);
     }
-    match status {
-        Ok(s) if s.success() => finish(job).await,
-        Ok(s) => Outcome::Failed {
-            message: explain_error(&tail)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("ffmpeg exited with code {}", s.code().map_or("?".into(), |c| c.to_string()))),
-            stderr_tail: tail,
-        },
-        Err(e) => Outcome::Failed { message: format!("waiting for ffmpeg failed: {e}"), stderr_tail: tail },
-    }
+    p.pass = pass;
+    p.passes = passes;
+    p
 }
 
 /// `q` on stdin (ffmpeg finalizes and exits), terminate after `CANCEL_GRACE`, kill at `CANCEL_KILL`.
@@ -265,17 +399,21 @@ async fn finish(job: &Job) -> Outcome {
     }
 }
 
-/// Copy stderr to the log file (if any) and return the last `STDERR_TAIL` lines.
-async fn collect_stderr(stderr: tokio::process::ChildStderr, log: Option<PathBuf>) -> String {
+/// Copy stderr to the log file (if any; `append` for later passes, after `header`) and
+/// return the last `STDERR_TAIL` lines.
+async fn collect_stderr(stderr: tokio::process::ChildStderr, log: Option<PathBuf>, append: bool, header: Option<String>) -> String {
     let mut log_file = match log {
         Some(p) => {
             if let Some(dir) = p.parent() {
                 let _ = tokio::fs::create_dir_all(dir).await;
             }
-            tokio::fs::File::create(p).await.ok()
+            tokio::fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(p).await.ok()
         }
         None => None,
     };
+    if let (Some(f), Some(h)) = (log_file.as_mut(), header) {
+        let _ = f.write_all(format!("{h}\n").as_bytes()).await;
+    }
     let mut tail: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL);
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -429,6 +567,21 @@ pub fn output_path_avoiding(
     let mut n = 1;
     while out.exists() || out == input || taken(&out) {
         out = dir.join(format!("{base}-{n}.{ext}"));
+        n += 1;
+    }
+    out
+}
+
+/// `path` itself, or `name-1.ext`, `name-2.ext`, … when it exists, is the input, or is
+/// `taken` (an output named exactly, e.g. by a queue file; never overwritten).
+pub fn exact_path_avoiding(path: &Path, input: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = path.file_stem().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut out = path.to_path_buf();
+    let mut n = 1;
+    while out.exists() || out == input || taken(&out) {
+        out = dir.join(if ext.is_empty() { format!("{stem}-{n}") } else { format!("{stem}-{n}.{ext}") });
         n += 1;
     }
     out

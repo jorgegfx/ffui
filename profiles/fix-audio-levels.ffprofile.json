@@ -1,0 +1,64 @@
+{
+  "id": "fix-audio-levels",
+  "name": "Fix audio levels",
+  "category": "improve",
+  "schemaVersion": 1,
+  "video": {
+    "codecs": [
+      "h264",
+      "hevc",
+      "av1",
+      "vp9"
+    ],
+    "backends": [
+      "nvenc",
+      "qsv",
+      "videotoolbox",
+      "amf",
+      "vaapi",
+      "software"
+    ],
+    "quality": 80,
+    "bitDepth": 8,
+    "speed": "balanced"
+  },
+  "limits": {
+    "maxShortSide": null,
+    "maxLongSide": null,
+    "maxFps": null,
+    "maxVideoBitrateK": null,
+    "maxFileSizeMB": null,
+    "allowUpscale": false,
+    "maxBitrateRatio": null,
+    "minVideoBitrateK": null
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateK": 192,
+    "maxChannels": 2,
+    "maxTracks": null,
+    "copyIfWithin": true,
+    "loudnorm": false
+  },
+  "subtitles": "copy",
+  "container": {
+    "format": "mkv",
+    "faststart": false
+  },
+  "steps": [
+    {
+      "id": "loudnorm",
+      "mode": "on",
+      "params": {
+        "i": -16,
+        "tp": -1.5,
+        "lra": 11
+      }
+    }
+  ],
+  "skipIf": {
+    "withinAllLimits": true
+  },
+  "discardIfNotSmaller": false,
+  "extraArgs": []
+}

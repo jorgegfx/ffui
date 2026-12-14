@@ -96,6 +96,8 @@ export component QueueScreen inherits Rectangle {
             Button { text: "Add files…"; primary: true; clicked => { Bridge.add-files(); } }
             Button { text: "Add folder…"; clicked => { Bridge.add-folder(); } }
             Rectangle { horizontal-stretch: 1; }
+            Button { text: "Import queue…"; clicked => { Bridge.import-queue(); } }
+            Button { text: "Export queue…"; clicked => { Bridge.export-queue(); } }
             Button { text: "Clear finished"; clicked => { Bridge.clear-finished(); } }
         }
         HorizontalBox {

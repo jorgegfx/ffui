@@ -58,17 +58,84 @@ pub fn speed_args(encoder: &str, speed: &str) -> Vec<String> {
     vec![flag.into(), value.into()]
 }
 
+/// How the video encoder's rate is controlled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rate {
+    /// Constant quality on the profile's 0–100 scale.
+    Quality(u32),
+    /// Average bitrate in kb/s (a file size target). `pass` is 1 or 2 for two-pass
+    /// encoding (see [`two_pass`]); `None` for one pass.
+    Bitrate { kbps: u64, pass: Option<u8> },
+}
+
+/// Software encoders that support two-pass encoding through ffmpeg.
+pub fn two_pass(encoder: &str) -> bool {
+    matches!(encoder, "libx264" | "libx265" | "libvpx-vp9")
+}
+
+/// Stats file prefix for two-pass encoding, relative to the job's work folder.
+pub const PASSLOG: &str = "ffui2pass";
+
 /// Codec, speed, rate control and pixel format for the output video stream.
 /// `mp4_like` adds the `hvc1` tag Apple players need for HEVC.
 pub fn video_args(encoder: &str, quality: u32, speed: &str, ten_bit: bool, mp4_like: bool) -> Vec<String> {
-    let q = quality_value(encoder, quality).to_string();
+    video_args_rate(encoder, Rate::Quality(quality), speed, ten_bit, mp4_like)
+}
+
+pub fn video_args_rate(encoder: &str, rate: Rate, speed: &str, ten_bit: bool, mp4_like: bool) -> Vec<String> {
     let fam = family(encoder);
     let mut a: Vec<String> = vec!["-c:v".into(), encoder.into()];
     if mp4_like && (encoder.starts_with("hevc_") || encoder == "libx265") {
         a.extend(["-tag:v", "hvc1"].map(String::from));
     }
     a.extend(speed_args(encoder, speed));
+    match rate {
+        Rate::Quality(quality) => quality_rate_args(&mut a, encoder, quality),
+        Rate::Bitrate { kbps, pass } => bitrate_args(&mut a, encoder, kbps, pass),
+    }
+    // QSV and VAAPI take their format from the hwupload filter instead.
+    if !matches!(fam, "qsv" | "vaapi") {
+        let pix = match (ten_bit, fam) {
+            (false, _) => "yuv420p",
+            (true, "software") => "yuv420p10le",
+            (true, _) => "p010le",
+        };
+        a.extend(["-pix_fmt".into(), pix.into()]);
+    }
+    a
+}
+
+/// Average-bitrate arguments: `-b:v` with a peak allowance, and the two-pass flags.
+fn bitrate_args(a: &mut Vec<String>, encoder: &str, kbps: u64, pass: Option<u8>) {
+    let k = |x: u64| format!("{x}k");
+    let fam = family(encoder);
+    a.extend(["-b:v".into(), k(kbps)]);
     match (encoder, fam) {
+        ("libx265", _) => {
+            let mut params = "log-level=error".to_string();
+            if let Some(n) = pass {
+                params.push_str(&format!(":pass={n}:stats={PASSLOG}.log"));
+            }
+            a.extend(["-x265-params".into(), params]);
+        }
+        ("libx264" | "libvpx-vp9", _) => {
+            if let Some(n) = pass {
+                a.extend(["-pass".into(), n.to_string(), "-passlogfile".into(), PASSLOG.into()]);
+            }
+            if encoder == "libvpx-vp9" {
+                a.extend(["-row-mt", "1"].map(String::from));
+            }
+        }
+        (_, "nvenc") => a.extend(["-rc".into(), "vbr".into(), "-maxrate".into(), k(kbps * 3 / 2), "-bufsize".into(), k(kbps * 2)]),
+        (_, "vaapi") => a.extend(["-rc_mode".into(), "VBR".into(), "-maxrate".into(), k(kbps * 3 / 2)]),
+        (_, "amf") => a.extend(["-rc".into(), "vbr_peak".into(), "-maxrate".into(), k(kbps * 3 / 2)]),
+        _ => a.extend(["-maxrate".into(), k(kbps * 3 / 2), "-bufsize".into(), k(kbps * 2)]),
+    }
+}
+
+fn quality_rate_args(a: &mut Vec<String>, encoder: &str, quality: u32) {
+    let q = quality_value(encoder, quality).to_string();
+    match (encoder, family(encoder)) {
         ("libx265", _) => a.extend(["-crf".into(), q, "-x265-params".into(), "log-level=error".into()]),
         ("libx264" | "libsvtav1", _) => a.extend(["-crf".into(), q]),
         ("libvpx-vp9", _) => a.extend(["-crf".into(), q, "-b:v".into(), "0".into(), "-row-mt".into(), "1".into()]),
@@ -85,16 +152,6 @@ pub fn video_args(encoder: &str, quality: u32, speed: &str, ten_bit: bool, mp4_l
         }
         _ => {}
     }
-    // QSV and VAAPI take their format from the hwupload filter instead.
-    if !matches!(fam, "qsv" | "vaapi") {
-        let pix = match (ten_bit, fam) {
-            (false, _) => "yuv420p",
-            (true, "software") => "yuv420p10le",
-            (true, _) => "p010le",
-        };
-        a.extend(["-pix_fmt".into(), pix.into()]);
-    }
-    a
 }
 
 /// Arguments that must come before `-i` (hardware device setup).
@@ -185,6 +242,17 @@ mod tests {
         assert!(upload_filter("h264_nvenc", false).is_none());
         assert!(!honors_maxrate("h264_qsv"));
         assert!(honors_maxrate("h264_nvenc"));
+    }
+
+    #[test]
+    fn bitrate_mode_and_two_pass() {
+        let a = video_args_rate("libx264", Rate::Bitrate { kbps: 1200, pass: Some(1) }, "balanced", false, true).join(" ");
+        assert_eq!(a, "-c:v libx264 -preset medium -b:v 1200k -pass 1 -passlogfile ffui2pass -pix_fmt yuv420p");
+        let a = video_args_rate("libx265", Rate::Bitrate { kbps: 800, pass: Some(2) }, "balanced", false, false).join(" ");
+        assert!(a.contains("-x265-params log-level=error:pass=2:stats=ffui2pass.log"), "{a}");
+        let a = video_args_rate("h264_nvenc", Rate::Bitrate { kbps: 1000, pass: None }, "balanced", false, true).join(" ");
+        assert_eq!(a, "-c:v h264_nvenc -preset p5 -b:v 1000k -rc vbr -maxrate 1500k -bufsize 2000k -pix_fmt yuv420p");
+        assert!(two_pass("libx264") && !two_pass("libsvtav1") && !two_pass("h264_nvenc"));
     }
 
     #[test]

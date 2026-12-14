@@ -1,6 +1,6 @@
 # FFmpeg UI — Product & Technical Spec
 
-Dec 7, 2026 (rev. 2: all-Rust UI) · @Jorge Gonzalez
+Dec 13, 2026 (rev. 4: M3 implemented) · @Jorge Gonzalez
 
 ## Overview
 
@@ -22,7 +22,7 @@ A local desktop app that wraps FFmpeg in a profile-driven UI. It discovers what 
 
 - A timeline editor or multi-clip editing.
 - Bundling FFmpeg. The app always uses the system FFmpeg build.
-- Watch folders and unattended automation (planned after v1).
+- Watch folders and unattended automation (planned after v1). Running a prepared queue file once (`ffui queue run`, see *Queue files*) is in v1.
 - Streaming / live encoding (RTMP, SRT).
 - Cloud or remote encoding.
 
@@ -313,7 +313,7 @@ Profiles describe **intent** (codec preference, quality, size cap, which improve
 - `audio.codec`: `aac` | `opus` | `copy`.
 - `subtitles`: `drop-image-based` (default for MP4) | `copy` | `drop-all`.
 - `discardIfNotSmaller`: if the finished output is not smaller than the input, delete it, keep the original, and show a "kept original" chip. Default `true` for compression profiles, `false` for improvement profiles (where a larger file can be the point).
-- `steps` are improvement filters, each `{ "id": "denoise", "mode": "auto" | "on" | "off", "params": {} }`. Step ids: `deinterlace`, `blacktrim`, `aspect`, `crop`, `denoise`, `stabilize`, `tonemap`, `enhance`, `loudnorm`.
+- `steps` are improvement filters, each `{ "id": "denoise", "mode": "auto" | "on" | "off", "params": {} }`. Step ids: `deinterlace`, `blacktrim`, `aspect`, `crop`, `denoise`, `stabilize`, `tonemap`, `enhance`, `upscale`, `loudnorm`; an unknown id or parameter is rejected.
 - `extraArgs` is the escape hatch for power users; shown in red in the command preview.
 
 **Limits — user-defined, 720p by default.** A profile can set any combination of limits, and the resolver re-encodes a file when it exceeds any one of them:
@@ -451,7 +451,7 @@ ffmpeg -hide_banner -y -progress pipe:1 -stats_period 0.5 \
 - Multi-pass steps (loudnorm, vidstab) run as chained sub-jobs; pass-1 outputs (JSON stats, `.trf` file) live in a per-job temp dir.
 - Write to `name.partial.mp4`, rename on success, so a crash never leaves a half file looking finished.
 - **Verify** every finished output before the rename: ffprobe reads per-stream lengths (`duration`, or MKV's `DURATION` tag) and checks that (a) each audio track is within 0.25 s of the video and (b) every stream is within 0.5 s + 0.1% of the expected length (the source length, minus anything a step trims). An audio/video gap the source already had is added to both tolerances, so it isn't blamed on the encode. A failed check keeps the output but marks the job with the issues ("audio track 1 is 42.00 s but video is 60.00 s"); the CLI exits non-zero.
-- Never overwrite inputs; output naming template default `{name}.{profileSlug}.{ext}`, collision → `-1`, `-2`.
+- Never overwrite inputs; output naming template default `{name}.{profileSlug}.{ext}`, collision → `-1`, `-2`. A file can carry its own output path or folder (set by a queue file, M3); the same collision rule applies to it.
 
 **Cancel / pause**
 
@@ -460,13 +460,53 @@ ffmpeg -hide_banner -y -progress pipe:1 -stats_period 0.5 \
 
 **Preview.** Encode a 10 s window using `-ss <t> -t 10` before `-i` (fast seek) with the same filter graph, then show original and result side by side with a wipe slider. Slint has no video widget, so the app plays frames itself: FFmpeg decodes both clips to raw RGBA on a pipe (`-f rawvideo -pix_fmt rgba -s <W>x<H> pipe:1`), the runner reads fixed-size frames, and the UI shows them as `slint::Image` from a `SharedPixelBuffer` on a timer. The wipe slider is a clip region over the two images. Audio is not played in the compare view in v1. Queue thumbnails use the same path with `-frames:v 1`.
 
+## Queue files
+
+A queue file (`*.ffqueue.json`) lists videos to encode, each with its profile and output, so a batch can be prepared once, shared, and loaded into the queue or run from the command line. Added in M3.
+
+```json
+{
+  "schemaVersion": 1,
+  "defaults": { "profile": "share-720p-h264", "outputDir": "out" },
+  "jobs": [
+    { "input": "raw/clip1.mov" },
+    { "input": "raw/clip2.mov", "profile": "clean-up-old-footage", "output": "out/clip2-clean.mp4" },
+    { "input": "raw/trip/", "profile": "small-720p-hevc", "outputDir": "out/trip",
+      "overrides": { "quality": 70, "maxShortSide": 1080, "steps": { "denoise": "on" }, "targetDar": "4:3" } }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schemaVersion` | Format version; a newer version than the app understands is rejected |
+| `defaults` | `profile`, `outputDir` used by jobs that don't set them; without them the app's default profile and output settings apply |
+| `jobs[].input` | A file, or a folder that expands to its videos (same rule as *Add folder*) |
+| `jobs[].profile` | Profile id (default, modified default or user profile) |
+| `jobs[].output` | Exact output file. Its extension must match the profile's container |
+| `jobs[].outputDir` | Output folder; the file name comes from the naming template. Not allowed together with `output`, or with a folder `input` plus `output` |
+| `jobs[].overrides` | The per-file overrides of File detail: `quality`, `maxShortSide`, `steps` (step id → `auto` / `on` / `off`), `targetDar` |
+
+**Rules**
+
+- Relative paths are resolved against the queue file's folder, so a project folder can be moved with its queue file.
+- Import checks the whole file first and shows one report: N jobs ready, and for each rejected entry the reason (missing input, unknown profile, extension doesn't match the container, invalid override). Valid entries are added and planned like any other file; a bad entry never blocks the others.
+- Outputs follow the queue's rules: inputs are never overwritten, and a taken output name gets `-1`, `-2`, including an explicit `output`. There is no overwrite option in v1.
+- The output path or folder is stored on the queue item in `queue.json`, so it survives restarts.
+- *Export queue…* writes the current queue in the same format (unfinished items only), so a queue round-trips.
+
+**Where it appears**
+
+- App: *Import queue…* and *Export queue…* on the Queue screen; a `.ffqueue.json` dropped on the window is imported.
+- CLI: `ffui queue check <file>` validates the file and prints every plan; `ffui queue run <file>` encodes it with the queue's concurrency limits and exits non-zero if any job fails or fails verification.
+
 ## UI screens
 
 Five screens behind a left sidebar; Queue is home.
 
 | Screen | What it shows | Key actions |
 | --- | --- | --- |
-| **Queue** (home) | Drop zone; one row per file: thumbnail, name, duration, resolution, codec, size, HDR/interlaced badges, chosen profile, resolved encoder, estimated output size, status + progress bar, ETA | Add files/folder, set profile per file or for all, reorder, start/pause/cancel, open output, show log |
+| **Queue** (home) | Drop zone; one row per file: thumbnail, name, duration, resolution, codec, size, HDR/interlaced badges, chosen profile, resolved encoder, estimated output size, status + progress bar, ETA | Add files/folder, import/export queue file (M3), set profile per file or for all, reorder, start/pause/cancel, open output, show log |
 | **File detail** (drawer) | Full MediaInfo, all streams, resolved plan with warnings ("QSV unavailable — using libx264"), **command preview** with copy button | Change this file's profile, override quality/resolution for this file; toggle steps, run 10 s preview and open side-by-side compare (M3) |
 | **Profiles** | Default (factory or modified) and custom profiles grouped by Compress / Improve; per profile a capability badge: ✅ ready, ⚠️ will fall back, ❌ no usable encoder | Set default, open the profiles folder, reload (M2); new, duplicate, edit (form ↔ JSON), reset, delete, validate, import/export `.ffprofile.json` (M4) |
 | **Capabilities** | FFmpeg path + version + build flags; matrix of codec (H.264, HEVC, AV1, VP9) × backend (Software, NVENC, QSV, VAAPI, VideoToolbox, AMF) with status and test time; filter availability for each improvement step | Re-detect, choose a different FFmpeg binary, copy diagnostics report |
@@ -518,8 +558,10 @@ The core crate is identical for all of these; only `ffui-app` would change.
 - `probe` — ffprobe JSON → `MediaInfo` (serde structs).
 - `profiles` — schema, validation, built-ins, import/export, migrations by `schemaVersion`.
 - `resolver` — profile + capabilities + MediaInfo → `Plan`. Pure function, no I/O.
-- `runner` — spawn via `tokio::process`, progress parsing, cancel/pause, temp files.
+- `analysis` (M3) — deep scans (`idet`, `cropdetect`, `blackdetect` + `silencedetect`, `signalstats`, loudnorm pass 1) into typed results, cached per file (path + size + mtime); the resolver takes them as input and stays pure.
+- `runner` — spawn via `tokio::process`, progress parsing, cancel/pause, temp files; multi-pass plans run as ordered passes in a per-job temp dir (M3).
 - `queue` — scheduling, concurrency, persistence.
+- `jobfile` (M3) — read, validate and write queue files (`*.ffqueue.json`).
 
 **Workspace layout**
 
@@ -539,7 +581,8 @@ ffui/
 **Storage** (OS app-data dir)
 
 - `capabilities.json` — cache from detection.
-- `queue.json` — the queue (input, profile, state and result per file); an unreadable file is moved to `queue.bad.json`.
+- `queue.json` — the queue (input, profile, overrides, optional output path or folder, state and result per file); an unreadable file is moved to `queue.bad.json`.
+- `analysis/` (M3) — cached deep-scan results per input file.
 - `profiles/*.ffprofile.json` — one file per user profile or modified default (easy to share and version); read at runtime.
 - `history.sqlite` (M4) — jobs, plans, results, input/output sizes; logs in `logs/<jobId>.log`, pruned after 30 days.
 - `settings.json` — output folder, naming template, concurrency, theme, default profile, chosen FFmpeg binary.
@@ -569,16 +612,34 @@ ffui/
 - **Resolver tests:** table-driven; fixtures = (capabilities, MediaInfo, profile) → expected args + warnings. Cover: no GPU, GPU listed but failing, portrait video, HDR input, already-small input, interlaced input, 1440×1080 with SAR 1:1 (squeezed), ambiguous 720×480 DV, black lead-in with and without a voice-over, an almost-all-black clip, and a low-contrast clip.
 - **Detector parser tests:** golden stderr/stdout from `blackdetect`, `silencedetect` and `signalstats` in `tests/fixtures/`.
 - **Integration:** a small corpus of generated clips (`testsrc2`, `sine`) in 1080p, 4K, portrait, interlaced, HDR-tagged; run every built-in profile in CI on Windows, macOS and Linux (software encoders), and nightly on GPU runners.
+- **Queue files:** valid files, each kind of rejected entry, relative paths, folder inputs, output collisions, and export → import round-trip.
 - **Quality calibration:** VMAF (`libvmaf`) on a reference set to tune the quality-to-CRF/CQ mapping per encoder.
 
 ## Milestones
 
 1. **M1 — Core (Rust, CLI only):** `ffui-core` with locator, capabilities Pass 1 + 2, probe, resolver, runner; `ffui plan` / `ffui run` in `ffui-cli`. Proves the logic on all three OSes without UI.
 2. **M2 — Slint desktop MVP:** Queue, File detail with command preview, Capabilities screen, 4 compression profiles, progress/cancel/pause, file dialogs and OS drag-and-drop check on each OS; installers for Windows (MSI), macOS (.dmg, signed and notarized) and Linux (AppImage, .deb).
-3. **M3 — Improve profiles:** deinterlace, denoise, loudnorm two-pass, stabilize two-pass, HDR→SDR, black-frame detection + trim, aspect fix with the "Looks stretched?" picker, look enhancement, preview + compare; VMAF calibration.
+3. **M3 — Improve profiles (done):** deinterlace, denoise, crop, loudnorm two-pass, stabilize two-pass, HDR→SDR, black-frame detection + trim, aspect fix with the "Looks stretched?" picker, look enhancement, per-file step overrides, preview + compare; `maxFileSizeMB` two-pass; queue files (import/export, `ffui queue check|run`); the eight built-in improve profiles; VMAF calibration.
 4. **M4 — Custom profiles:** editor (form + JSON) including all limits, validation, import/export, history view. **v1 ships here.**
 5. **M5 — Polish:** auto-update (signed update manifest checked at launch; `cargo-packager`'s updater or the `self_update` crate), notifications and tray icon.
 6. **After v1:** watch folders and unattended automation; cutting black segments in the middle of a video; content-based stretch detection (e.g. face proportions).
+
+**M3 as built** (differences from the build order below)
+
+- **Pass and finalizing status** are fields of the job's progress (`pass`, `passes`, `finalizing`), not new queue states; analysis shows as the probing item's activity ("Analyzing black frames…").
+- **Work files** of multi-pass jobs go to a per-job folder under the OS temp folder (`ffui-work`), deleted when the job ends; there is no temp-dir setting yet.
+- **Strong denoise** uses CPU `nlmeans`; `nlmeans_opencl` is not used yet.
+- **Calibration** (`ffui calibrate`) is built and tested, but the quality table hasn't been re-fitted on a real reference set yet.
+
+**M3 build order**
+
+1. **Queue files** first: independent of the rest and small. Ships with `quality` and `maxShortSide` overrides; `steps` and `targetDar` overrides are accepted once step 5 lands.
+2. **Foundations:** typed `steps` in the profile schema (unknown step ids rejected); the `analysis` module; the filter graph builder in the fixed order; multi-pass plans in the runner with weighted progress, pause/cancel in any pass, the `pass 2` / `finalizing` states and the temp dir setting. `maxFileSizeMB` two-pass is the first user.
+3. **Single-pass steps:** deinterlace (`bwdif`, fallback `yadif`), crop, denoise (`hqdn3d`; `nlmeans` / `nlmeans_opencl` for Strong), HDR→SDR (`zscale` + `tonemap`; an error chip when libzimg is missing).
+4. **Two-pass steps:** loudnorm (video copied when nothing else re-encodes), stabilize (`vidstabdetect` / `vidstabtransform`, fallback `deshake`).
+5. **Black frames, aspect, look,** and per-file step overrides in File detail.
+6. **Preview + compare** and the "Looks stretched?" picker (raw RGBA frames on a pipe shown as `slint::Image`).
+7. **Built-in improve profiles, VMAF calibration** (developer-only `ffui calibrate`, needs libvmaf; updates the quality table in code), detector and resolver tests, CI runs every built-in profile.
 
 ## Decisions
 
@@ -598,3 +659,7 @@ ffui/
 | UI ↔ core communication | Direct Rust calls; progress via channel + `slint::invoke_from_event_loop`, in-process (no IPC, no sidecar) |
 | UI license | Slint Royalty-free (attribution in About); GPLv3 if the app goes open source |
 | Packaging | `cargo-packager`: MSI, .dmg (signed + notarized), AppImage and .deb |
+| Queue files | `*.ffqueue.json` lists input, profile and output per job; imported into the queue or run with `ffui queue run`. Explicit outputs never overwrite (collision → `-1`). In M3, built first. `queue run` exits non-zero if an entry was rejected, too |
+| Codec in improve profiles | A source codec listed in an improve profile's `video.codecs` is never a reason to re-encode, so audio-only and aspect-only fixes stay lossless |
+| Auto deinterlace | Needs `idet` to find >30% interlaced frames *with one consistent field order*; a TFF/BFF mix is fine progressive detail fooling `idet` |
+| Black trim in `auto` | Trims only when the file is re-encoded anyway; turning a skip or remux into an encode needs the step set to `on` |

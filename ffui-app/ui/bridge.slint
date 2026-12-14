@@ -35,6 +35,16 @@ export struct FileRow {
     has-log: bool,
 }
 
+// One improvement step in File detail: the profile's mode and this file's choice.
+export struct StepToggle {
+    id: string,
+    name: string,
+    // "Profile: auto" etc.
+    profile-mode: string,
+    // 0 = as in the profile, 1 = auto, 2 = on, 3 = off
+    choice: int,
+}
+
 export struct StreamRow {
     kind: string,
     text: string,
@@ -54,6 +64,11 @@ export struct FileDetail {
     command: string,
     result: [KeyValue],
     can-override: bool,
+    steps: [StepToggle],
+    // Aspect note for the picker button, e.g. "4:3 chosen" or "may be squeezed".
+    aspect-note: string,
+    // Preview + compare is possible (probed, planned, has video).
+    can-preview: bool,
 }
 
 export struct CapCell {
@@ -103,6 +118,8 @@ export global Bridge {
     in-out property <int> selected-id: -1;
     callback add-files();
     callback add-folder();
+    callback import-queue();
+    callback export-queue();
     callback clear-finished();
     callback apply-profile-to-all(int);
     callback set-profile(int, int);
@@ -125,6 +142,30 @@ export global Bridge {
     in-out property <int> detail-quality-index;
     in-out property <int> detail-resolution-index;
     callback set-overrides(int, int, int);
+    in property <[string]> step-choices;
+    callback set-step(int, string, int);
+
+    // "Looks stretched?" picker: one still shown stretched to each candidate ratio.
+    in property <bool> picker-open;
+    in property <bool> picker-loading;
+    in property <image> picker-still;
+    // Display ratio the file has now (the "As it is" candidate).
+    in property <float> picker-shown-ratio: 1.333;
+    callback open-picker(int);
+    callback close-picker();
+    // "" = looks right as it is (aspect step off for this file).
+    callback pick-aspect(int, string);
+
+    // Preview + compare (10 s with the file's real settings).
+    // "" | "working" | "ready" | error text
+    in property <string> preview-state;
+    in property <image> preview-before;
+    in property <image> preview-after;
+    in property <string> preview-info;
+    in-out property <float> preview-wipe: 0.5;
+    in-out property <bool> preview-playing: true;
+    callback make-preview(int);
+    callback close-preview();
 
     // --- capabilities -----------------------------------------------------------
     in property <bool> detecting;

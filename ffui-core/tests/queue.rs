@@ -30,6 +30,7 @@ fn config(dir: &Path, limits: Limits, default_profile: &str) -> Config {
         naming_template: ffui_core::runner::DEFAULT_TEMPLATE.into(),
         log_dir: Some(dir.join("logs")),
         default_profile: default_profile.into(),
+        analysis_cache: None,
     }
 }
 

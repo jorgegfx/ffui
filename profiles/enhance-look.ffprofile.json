@@ -1,0 +1,56 @@
+{
+  "id": "enhance-look",
+  "name": "Enhance look",
+  "category": "improve",
+  "schemaVersion": 1,
+  "video": {
+    "codecs": [
+      "h264"
+    ],
+    "backends": [
+      "nvenc",
+      "qsv",
+      "videotoolbox",
+      "amf",
+      "vaapi",
+      "software"
+    ],
+    "quality": 80,
+    "bitDepth": 8,
+    "speed": "balanced"
+  },
+  "limits": {
+    "maxShortSide": null,
+    "maxLongSide": null,
+    "maxFps": null,
+    "maxVideoBitrateK": null,
+    "maxFileSizeMB": null,
+    "allowUpscale": false,
+    "maxBitrateRatio": null,
+    "minVideoBitrateK": null
+  },
+  "audio": {
+    "codec": "copy",
+    "bitrateK": 192,
+    "maxChannels": 2,
+    "maxTracks": null,
+    "copyIfWithin": true,
+    "loudnorm": false
+  },
+  "subtitles": "copy",
+  "container": {
+    "format": "mp4",
+    "faststart": true
+  },
+  "steps": [
+    {
+      "id": "enhance",
+      "mode": "on"
+    }
+  ],
+  "skipIf": {
+    "withinAllLimits": true
+  },
+  "discardIfNotSmaller": false,
+  "extraArgs": []
+}

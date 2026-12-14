@@ -74,6 +74,7 @@ async fn probe_resolve_run_end_to_end() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let job = Job {
         ffmpeg: bins.ffmpeg.clone(),
+        passes: plan.passes,
         args: plan.args,
         input: input.clone(),
         partial: partial.clone(),
@@ -139,6 +140,7 @@ async fn pause_resume_and_cancel() {
     .collect();
     let job = Job {
         ffmpeg: bins.ffmpeg.clone(),
+        passes: vec![],
         args,
         input: dir.join("unused"),
         partial: partial.clone(),
@@ -197,6 +199,7 @@ async fn verification_reports_short_audio() {
         .collect();
     let job = Job {
         ffmpeg: bins.ffmpeg.clone(),
+        passes: vec![],
         args,
         input: input.clone(),
         partial,

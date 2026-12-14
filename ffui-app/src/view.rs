@@ -6,13 +6,15 @@ use ffui_core::capabilities::Capabilities;
 use ffui_core::diagnostics::{self, CellStatus, StepStatus};
 use ffui_core::locator::Binaries;
 use ffui_core::probe::MediaInfo;
+use ffui_core::aspect;
 use ffui_core::profiles::{Library, Profile, Source};
+use ffui_core::steps::{self, Mode};
 use ffui_core::queue::{Item, Overrides, State};
 use ffui_core::resolver::{self, PlanKind};
 use ffui_core::runner;
 use slint::{ModelRc, SharedString, VecModel};
 
-use crate::{CapCell, CapRow, Chip, FileDetail, FileRow, KeyValue, ProfileRow, StepRow, StreamRow};
+use crate::{CapCell, CapRow, Chip, FileDetail, FileRow, KeyValue, ProfileRow, StepRow, StepToggle, StreamRow};
 
 pub fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
@@ -55,9 +57,83 @@ pub fn choice_labels(c: &[(&str, Option<u32>)]) -> ModelRc<SharedString> {
     strings(c.iter().map(|(l, _)| l.to_string()))
 }
 
-pub fn overrides_from(quality_index: i32, resolution_index: i32) -> Overrides {
+/// `base` (the file's current overrides) with quality and resolution from the combos.
+pub fn overrides_from(quality_index: i32, resolution_index: i32, base: &Overrides) -> Overrides {
     let pick = |c: &[(&str, Option<u32>)], i: i32| c.get(i.max(0) as usize).and_then(|(_, v)| *v);
-    Overrides { quality: pick(QUALITY_CHOICES, quality_index), max_short_side: pick(RESOLUTION_CHOICES, resolution_index) }
+    Overrides {
+        quality: pick(QUALITY_CHOICES, quality_index),
+        max_short_side: pick(RESOLUTION_CHOICES, resolution_index),
+        ..base.clone()
+    }
+}
+
+/// Labels of the per-file step combo, in `StepToggle::choice` order.
+pub const STEP_CHOICES: &[&str] = &["As in profile", "Auto", "On", "Off"];
+
+pub fn step_choice_labels() -> ModelRc<SharedString> {
+    strings(STEP_CHOICES.iter().map(|s| s.to_string()))
+}
+
+fn choice_mode(choice: i32) -> Option<Mode> {
+    match choice {
+        1 => Some(Mode::Auto),
+        2 => Some(Mode::On),
+        3 => Some(Mode::Off),
+        _ => None,
+    }
+}
+
+/// `base` with step `id` set to combo choice `choice` (0 = back to the profile's mode).
+pub fn with_step(base: &Overrides, id: &str, choice: i32) -> Overrides {
+    let mut o = base.clone();
+    match choice_mode(choice) {
+        Some(m) => {
+            o.steps.insert(id.to_string(), m);
+        }
+        None => {
+            o.steps.remove(id);
+        }
+    }
+    o
+}
+
+/// `base` with the aspect picked in "Looks stretched?": a ratio, or `None` = as it is.
+pub fn with_aspect(base: &Overrides, dar: Option<&str>) -> Overrides {
+    let mut o = base.clone();
+    match dar {
+        Some(d) => {
+            o.target_dar = Some(d.to_string());
+            if o.steps.get("aspect") == Some(&Mode::Off) {
+                o.steps.remove("aspect");
+            }
+        }
+        None => {
+            o.target_dar = None;
+            o.steps.insert("aspect".into(), Mode::Off);
+        }
+    }
+    o
+}
+
+fn step_toggles(profile: Option<&Profile>, o: &Overrides) -> Vec<StepToggle> {
+    steps::IDS
+        .iter()
+        .map(|id| {
+            let pm = profile.map_or(Mode::Off, |p| p.mode(id));
+            let choice = match o.steps.get(*id) {
+                Some(Mode::Auto) => 1,
+                Some(Mode::On) => 2,
+                Some(Mode::Off) => 3,
+                None => 0,
+            };
+            StepToggle {
+                id: (*id).into(),
+                name: steps::label(id).into(),
+                profile_mode: format!("profile: {}", pm.as_str()).into(),
+                choice,
+            }
+        })
+        .collect()
 }
 
 pub fn override_indices(o: &Overrides) -> (i32, i32) {
@@ -135,6 +211,12 @@ fn chips(it: &Item) -> Vec<Chip> {
     if it.overrides.max_short_side.is_some() {
         c.push(chip("custom resolution", "info"));
     }
+    if !it.overrides.steps.is_empty() {
+        c.push(chip("custom steps", "info"));
+    }
+    if let Some(d) = &it.overrides.target_dar {
+        c.push(chip(format!("aspect {d}"), "info"));
+    }
     match it.state {
         State::Skipped => c.push(chip("skipped", "info")),
         State::Kept => c.push(chip("kept original", "warn")),
@@ -162,16 +244,24 @@ fn status(it: &Item) -> String {
         (false, false) => format!("{note}\n{s}"),
     };
     match it.state {
-        State::Probing => with_note(if it.media.is_some() { "Waiting for capability detection…".into() } else { "Reading file…".into() }),
+        State::Probing => with_note(match (&it.activity, &it.media) {
+            (Some(a), _) => a.clone(),
+            (None, Some(_)) => "Waiting for capability detection…".into(),
+            (None, None) => "Reading file…".into(),
+        }),
         State::Waiting => with_note(match &it.plan {
             Some(p) if !p.reasons.is_empty() => format!("Waiting for a free slot · {}", p.reasons.join("; ")),
             _ => "Waiting for a free slot".into(),
         }),
         State::Running | State::Paused => {
             let Some(pr) = &it.progress else { return String::new() };
+            if pr.finalizing {
+                return "Checking the output…".into();
+            }
+            let pass = if pr.passes > 1 { format!("Pass {} of {}  ·  ", pr.pass, pr.passes) } else { String::new() };
             let speed = pr.speed.map_or(String::new(), |s| format!("  ·  {s:.2}x"));
             let eta = pr.eta_sec.map_or(String::new(), |e| format!("  ·  ETA {}", fmt_duration(e)));
-            format!("{:.1}%{speed}{eta}", pr.percent)
+            format!("{pass}{:.1}%{speed}{eta}", pr.percent)
         }
         State::Cancelling => "Cancelling…".into(),
         State::Done => {
@@ -196,7 +286,7 @@ fn status(it: &Item) -> String {
 
 // --- file detail ---------------------------------------------------------------------
 
-pub fn detail(it: &Item, ffmpeg: Option<&Path>) -> FileDetail {
+pub fn detail(it: &Item, ffmpeg: Option<&Path>, profile: Option<&Profile>) -> FileDetail {
     let mut general = Vec::new();
     let mut streams = Vec::new();
     if let Some(m) = &it.media {
@@ -307,7 +397,14 @@ pub fn detail(it: &Item, ffmpeg: Option<&Path>) -> FileDetail {
                     {
                         *last = out.to_string_lossy().into_owned();
                     }
-                    resolver::command_line(ff, &args)
+                    // Passes that run first (stabilization, two-pass encode) come before it.
+                    let mut lines: Vec<String> =
+                        p.passes.iter().map(|a| resolver::command_line(ff, &without_progress(a))).collect();
+                    lines.push(resolver::command_line(ff, &args));
+                    if lines.len() > 1 {
+                        lines.insert(0, "# run in an empty folder (the passes share work files)".into());
+                    }
+                    lines.join("\n")
                 }
                 _ => String::new(),
             };
@@ -329,7 +426,35 @@ pub fn detail(it: &Item, ffmpeg: Option<&Path>) -> FileDetail {
         command: command.into(),
         result: model(result),
         can_override: !it.state.is_active() && it.state != State::Done,
+        steps: model(step_toggles(profile, &it.overrides)),
+        aspect_note: aspect_note(it).into(),
+        can_preview: it.media.as_ref().is_some_and(|m| m.video.is_some()) && it.plan.is_some(),
     }
+}
+
+fn aspect_note(it: &Item) -> String {
+    if let Some(d) = &it.overrides.target_dar {
+        return format!("shown as {d} (your choice)");
+    }
+    if it.overrides.steps.get("aspect") == Some(&Mode::Off) {
+        return "aspect kept as it is (your choice)".into();
+    }
+    let Some(v) = it.media.as_ref().and_then(|m| m.video.as_ref()) else { return String::new() };
+    let a = aspect::check(v);
+    if a.reason.is_empty() { format!("shown as {}", aspect::ratio_label(a.shown)) } else { a.reason }
+}
+
+/// "Preview 1.9 MB for 10 s → about 41 MB for the whole file · reasons"
+pub fn preview_info(p: &ffui_core::preview::Preview, full_duration_sec: f64) -> String {
+    let mut s = format!("Preview {} for {:.0} s", fmt_mb(p.out_size), p.window.len_sec);
+    if full_duration_sec > p.window.len_sec {
+        s.push_str(&format!(" → about {} for the whole file", fmt_mb(p.projected_size(full_duration_sec))));
+    }
+    s.push_str(&format!(" · from {}", fmt_duration(p.window.start_sec)));
+    if !p.plan.reasons.is_empty() {
+        s.push_str(&format!("\n{}", p.plan.reasons.join("; ")));
+    }
+    s
 }
 
 /// `args` without `-nostats` and `-progress <url>`, which only the app needs.
@@ -515,10 +640,26 @@ mod tests {
     fn override_choices_round_trip() {
         for q in 0..QUALITY_CHOICES.len() as i32 {
             for r in 0..RESOLUTION_CHOICES.len() as i32 {
-                assert_eq!(override_indices(&overrides_from(q, r)), (q, r));
+                assert_eq!(override_indices(&overrides_from(q, r, &Overrides::default())), (q, r));
             }
         }
-        assert_eq!(overrides_from(0, 1), Overrides { quality: None, max_short_side: Some(0) });
+        assert_eq!(
+            overrides_from(0, 1, &Overrides::default()),
+            Overrides { quality: None, max_short_side: Some(0), ..Default::default() }
+        );
+    }
+
+    #[test]
+    fn step_and_aspect_choices_keep_the_other_overrides() {
+        let base = Overrides { quality: Some(70), ..Default::default() };
+        let o = with_step(&base, "denoise", 2);
+        assert_eq!((o.quality, o.steps["denoise"]), (Some(70), Mode::On));
+        assert!(with_step(&o, "denoise", 0).steps.is_empty());
+        let picked = with_aspect(&o, Some("4:3"));
+        assert_eq!(picked.target_dar.as_deref(), Some("4:3"));
+        let kept = with_aspect(&picked, None);
+        assert_eq!((kept.target_dar.clone(), kept.steps["aspect"]), (None, Mode::Off));
+        assert_eq!(overrides_from(0, 0, &kept).steps["denoise"], Mode::On, "combos keep step choices");
     }
 
     #[test]

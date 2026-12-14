@@ -4,7 +4,7 @@ A local, profile-driven front end for FFmpeg, written entirely in Rust.
 
 ffui finds out what your FFmpeg build and GPU can actually do and inspects each input with ffprobe. It then turns a profile such as "Share — 720p H.264" into a checked FFmpeg command and runs it with progress, pause and cancel. It always shows the exact command, so you can learn FFmpeg from it instead of having it hidden.
 
-> **Status: M2 (desktop app) built and tested on Windows.** The core library, command-line tool and desktop app work on Windows (tested with FFmpeg 9.0 and NVENC), and the Windows installer builds. The macOS and Linux code paths and installers are set up in CI but have not been run yet. See [SPEC.md](SPEC.md) for the full design and roadmap.
+> **Status: M3 (improvement profiles and queue files) done; M4 (profile editor) is next.** The core library, command-line tool and desktop app work on Windows (tested with FFmpeg 9.0 and NVENC), and the Windows installer builds. The VMAF calibration tool is in place, but the quality table hasn't been re-fitted on real footage yet. CI builds and tests on Windows, macOS and Linux: everything passes on macOS and Linux; on the Windows runner one integration test (pausing an encode) still fails, though it passes on a local Windows machine. The macOS and Linux installers haven't been built yet (they build on `v*` tags). See [SPEC.md](SPEC.md) for the full design and roadmap.
 
 ## Features
 
@@ -24,6 +24,9 @@ ffui finds out what your FFmpeg build and GPU can actually do and inspects each 
   - Writes to a `.partial` file and renames it only on success.
   - Never overwrites inputs.
   - Can keep the original when the output isn't smaller.
+- **Improvement profiles** for home, phone and old digitized footage: deinterlace, crop black bars, denoise, stabilize, HDR → SDR, black-frame trim, aspect fix (including squeezed "skinny and tall" video, fixed losslessly when nothing else changes), look enhancement (levels, color, sharpening), upscale and loudness normalization. Steps set to *auto* decide from a deep analysis of the file (cached), and every change they make shows up as a reason or a warning.
+- **Multi-pass jobs:** two-pass stabilization and a file-size target (`maxFileSizeMB`, two-pass on libx264/libx265/VP9), with progress, pause and cancel across passes.
+- **Queue files** (`*.ffqueue.json`): a batch of videos with their profiles, outputs and per-file overrides, loaded into the app or run with `ffui-cli queue run`.
 - **Post-encode verification:** checks that the video and audio tracks have the same length, and that the output isn't shorter than the input.
 - **Editable profiles:** the built-in defaults are compiled in, and JSON files in a profiles folder override them or add new ones at runtime.
 - **Plain-language errors** for common failures (driver missing, disk full, corrupt input), with a full log for each job.
@@ -58,6 +61,16 @@ ffui-cli plan share-720p-h264 "holiday.mov"
 
 # Resolve and encode (Ctrl+C cancels and deletes the partial file)
 ffui-cli run share-720p-h264 clip1.mp4 clip2.mkv
+
+# Improve: analysis runs first when the profile's steps need it
+ffui-cli run clean-up-old-footage old-tape.mp4
+
+# Queue files: check every entry and print each plan, or encode the whole batch
+ffui-cli queue check jobs.ffqueue.json
+ffui-cli queue run jobs.ffqueue.json      # exit code 1 if any job fails, fails verification or is rejected
+
+# Developer tool: fit the quality table to VMAF (needs an FFmpeg with libvmaf)
+ffui-cli calibrate clip1.mp4 clip2.mp4 --encoder libx264
 ```
 
 Example run:
@@ -95,7 +108,12 @@ Global options:
 - **Keyboard:** Space pause/resume, Delete remove, ↑/↓ select, Esc close details.
 - **The queue survives restarts.** It is saved to `queue.json`. Files that were waiting or encoding when the app closed start again on the next launch, and their half-written outputs are deleted. A file whose encode was cut off twice by the app closing unexpectedly is marked failed instead, so a file that crashes the app can't loop.
 
-**File detail** (click a row): the result, the plan with its reasons and warnings, the exact FFmpeg command with a *Copy* button (it runs as-is in a terminal), the file's info and every stream. The file's profile, quality and resolution can be changed here until it starts encoding.
+**File detail** (click a row): the result, the plan with its reasons and warnings, the exact FFmpeg command with a *Copy* button (it runs as-is in a terminal; multi-pass jobs list every pass), the file's info and every stream. Until the file starts encoding you can change, for this file only, its profile, quality, resolution and each improvement step (*As in profile* / *Auto* / *On* / *Off*). Also in File detail:
+
+- **Preview 10 s** encodes ten seconds with the file's real settings and plays the source and the result in one frame, with a wipe line you drag to compare them. It also projects the size of the whole output.
+- **Looks stretched?** shows one frame at 4:3, at 16:9 and as it is now. Picking one fixes the aspect for this file; *As it is* turns the aspect fix off.
+
+The Queue screen also has *Import queue…* and *Export queue…* (unfinished files, in the queue-file format). Dropping a `.ffqueue.json` on the window imports it. A file that needs analysis shows what is being measured while it waits.
 
 **Profiles:** every profile, grouped by Compress / Improve, with a badge saying whether it works on this machine (✅ ready, ⚠️ will fall back, ❌ no usable encoder). *Use for new files*, *Open profiles folder* and *Reload* (after editing the JSON files). The profile editor is M4.
 
@@ -144,7 +162,12 @@ A profile is a JSON file (`*.ffprofile.json`). Its main fields:
 
 See [`profiles/share-720p-h264.ffprofile.json`](profiles/share-720p-h264.ffprofile.json) for a complete example.
 
-Built-in defaults: `share-720p-h264`, `small-720p-hevc`, `smallest-720p-av1` and `screen-recording`. `video.keyframeSec` sets a keyframe interval in seconds (the screen-recording profile uses 10).
+Built-in defaults:
+
+- **Compress:** `share-720p-h264`, `small-720p-hevc`, `smallest-720p-av1`, `screen-recording`. `video.keyframeSec` sets a keyframe interval in seconds (the screen-recording profile uses 10).
+- **Improve:** `clean-up-old-footage`, `fix-stretched-video`, `enhance-look`, `strong-denoise`, `stabilize`, `fix-audio-levels`, `hdr-to-sdr`, `upscale-2x`.
+
+Improvement steps are listed in `steps`, each `{ "id": "denoise", "mode": "auto" | "on" | "off", "params": { … } }`. The ids are `deinterlace`, `blacktrim`, `aspect`, `crop`, `denoise`, `stabilize`, `tonemap`, `enhance`, `upscale` and `loudnorm`; see [`profiles/clean-up-old-footage.ffprofile.json`](profiles/clean-up-old-footage.ffprofile.json). In an improve profile, a source whose codec is in `video.codecs` is not re-encoded just to change codec. So *Fix audio levels* copies the video, and *Fix stretched video* fixes the aspect losslessly when nothing else changes.
 
 Profiles are loaded at runtime:
 
@@ -183,9 +206,9 @@ All of these are in the app-data folder (`%APPDATA%\ffui` on Windows):
 ## Project layout
 
 ```
-ffui-core/   library: locator, capabilities, diagnostics, probe, resolver, encoders, runner, verify,
-             profiles, queue, thumbnail, settings
-ffui-cli/    command-line front end (M1 test harness)
+ffui-core/   library: locator, capabilities, diagnostics, probe, analysis, aspect, steps, resolver,
+             encoders, runner, verify, profiles, queue, jobfile, preview, thumbnail, settings
+ffui-cli/    command-line front end
 ffui-app/    Slint desktop app
   build.rs    compiles ui/*.slint with the per-OS widget style
   ui/         Slint markup, one file per screen
@@ -208,18 +231,44 @@ The integration tests:
 - check that pause, resume and cancel work
 - check that verification reports an output with audio cut short
 - run a batch through the queue (unique output names, skip, failure), and check that pause, reorder, cancel, retry and restart after closing work
+- run the detectors on a generated "old tape" (interlaced, letterboxed, black and silent intro, quiet audio)
+- run every built-in profile, the clean-up profile end to end, a two-pass size target, the preview, and a queue file through the queue
 
 ## Roadmap
 
 | Milestone | Scope |
 | --- | --- |
 | **M1** (done) | Core and CLI |
-| **M2** (done on Windows; macOS/Linux pending a CI run) | Slint desktop app: queue that survives restarts, file details, Profiles, Capabilities and Settings screens, installers |
-| **M3** | Improvement profiles: deinterlace, denoise, loudnorm, stabilize, HDR→SDR, black-frame trim, aspect fix, preview |
-| **M4** | Profile editor, import and export. v1 ships here |
+| **M2** (done) | Slint desktop app: queue that survives restarts, file details, Profiles, Capabilities and Settings screens, installers |
+| **M3** (done) | Queue files (below); improvement profiles: deinterlace, crop, denoise, loudnorm, stabilize, HDR→SDR, black-frame trim, aspect fix with a "Looks stretched?" picker, look enhancement; per-file step overrides; 10-second preview with side-by-side compare; `maxFileSizeMB`; VMAF-calibrated quality |
+| **M4** | Profile editor (form + JSON), profile import and export, history view. v1 ships here |
 | **M5** | Auto-update, notifications, tray icon |
 
 See [SPEC.md](SPEC.md#milestones) for details.
+
+### Queue files
+
+A queue file (`*.ffqueue.json`) lists the videos to encode, each with its profile and output, so a batch can be prepared once and reused:
+
+```json
+{
+  "schemaVersion": 1,
+  "defaults": { "profile": "share-720p-h264", "outputDir": "out" },
+  "jobs": [
+    { "input": "raw/clip1.mov" },
+    { "input": "raw/clip2.mov", "profile": "small-720p-hevc", "output": "out/clip2-small.mp4" },
+    { "input": "raw/trip/", "outputDir": "out/trip",
+      "overrides": { "quality": 70, "steps": { "denoise": "on" }, "targetDar": "4:3" } }
+  ]
+}
+```
+
+- Paths are relative to the queue file; a folder input adds the videos in it.
+- The desktop app imports one with *Import queue…* or by dropping it on the window, and can export the current queue in the same format.
+- The CLI checks one with `ffui-cli queue check jobs.ffqueue.json` and runs it with `ffui-cli queue run jobs.ffqueue.json`.
+- The whole file is checked first: bad entries are reported and skipped, and an existing output is never overwritten (`-1`, `-2` is added).
+
+See [SPEC.md](SPEC.md#queue-files) for the format.
 
 ## License
 

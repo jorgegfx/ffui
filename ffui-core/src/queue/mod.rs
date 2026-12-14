@@ -5,18 +5,23 @@
 //! cloneable [`QueueHandle`] and receive [`Update`]s on a channel (throttled while
 //! jobs run), so a UI never shares locks with the queue. Files start as soon as they
 //! are added and planned; [`state::next_to_start`] decides what runs next.
+//!
+//! Planning may need deep analysis first (interlace, crop, black frames, picture
+//! stats, loudness: see [`crate::analysis`]); it runs while the item shows as
+//! probing, a few files at a time, and its results are cached on disk.
 
 pub mod state;
 pub mod store;
 
-pub use state::{Class, Item, ItemId, JobResult, Limits, Overrides, State};
+pub use state::{Class, Item, ItemId, JobResult, Limits, OutputTarget, Overrides, State};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use crate::analysis::{self, Analysis};
 use crate::capabilities::{self, Capabilities};
 use crate::locator::Binaries;
 use crate::probe::{self, MediaInfo};
@@ -27,6 +32,8 @@ use crate::runner::{self, Event, Job, JobControl, Outcome, VerifyWith};
 
 /// Files probed at once (spec: 4).
 pub const PROBE_PARALLEL: usize = 4;
+/// Files analyzed at once (each scan decodes a lot of the file).
+pub const ANALYZE_PARALLEL: usize = 2;
 /// Most progress updates per running job per second.
 pub const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How often a changed queue is written to disk.
@@ -69,6 +76,19 @@ pub struct Config {
     pub log_dir: Option<PathBuf>,
     /// Profile for files added without one.
     pub default_profile: String,
+    /// Deep-analysis cache (`analysis::default_cache_dir`); `None` keeps no cache.
+    pub analysis_cache: Option<PathBuf>,
+}
+
+/// A file to add with its own settings (from a queue file).
+#[derive(Debug, Clone, Default)]
+pub struct NewJob {
+    pub input: PathBuf,
+    /// `None`: the default profile.
+    pub profile: Option<String>,
+    /// `None`: the app's output folder and naming template.
+    pub target: Option<OutputTarget>,
+    pub overrides: Overrides,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +115,7 @@ pub enum Detection {
 #[derive(Debug)]
 enum Command {
     Add(Vec<PathBuf>, Option<String>),
+    AddJobs(Vec<NewJob>),
     Remove(Vec<ItemId>),
     Move(ItemId, usize),
     SetProfile(Vec<ItemId>, String),
@@ -126,6 +147,10 @@ impl QueueHandle {
     /// Add files with the default profile. Pass folders through [`expand`] first.
     pub fn add(&self, files: Vec<PathBuf>) {
         self.send(Command::Add(files, None));
+    }
+    /// Add files, each with its own profile, output and overrides (a queue file).
+    pub fn add_jobs(&self, jobs: Vec<NewJob>) {
+        self.send(Command::AddJobs(jobs));
     }
     pub fn add_with_profile(&self, files: Vec<PathBuf>, profile_id: &str) {
         self.send(Command::Add(files, Some(profile_id.to_string())));
@@ -215,6 +240,8 @@ pub fn start(bins: Binaries, library: Library, config: Config) -> (QueueHandle, 
         updates: upd_tx,
         internal: int_tx,
         probe_slots: Arc::new(Semaphore::new(PROBE_PARALLEL)),
+        analyze_slots: Arc::new(Semaphore::new(ANALYZE_PARALLEL)),
+        analyzing: HashSet::new(),
         detect_gen: 0,
         dirty: false,
         shutdown: None,
@@ -242,6 +269,7 @@ enum Internal {
     Caps(u64, Result<Capabilities, String>),
     Probed(ItemId, Result<MediaInfo, String>),
     Thumb(ItemId, Option<Thumbnail>),
+    Analyzed(ItemId, Analysis),
     Job(ItemId, Event),
     Finished(ItemId, Outcome),
 }
@@ -258,6 +286,9 @@ struct Queue {
     updates: mpsc::UnboundedSender<Update>,
     internal: mpsc::UnboundedSender<Internal>,
     probe_slots: Arc<Semaphore>,
+    analyze_slots: Arc<Semaphore>,
+    /// Items with an analysis running.
+    analyzing: HashSet<ItemId>,
     /// Bumped by every detection run, so a stale result is ignored.
     detect_gen: u64,
     /// The saved file is out of date.
@@ -383,6 +414,7 @@ impl Queue {
         it.reset();
         if reprobe {
             it.media = None;
+            it.analysis = None;
         }
         if self.items[i].media.is_some() {
             self.plan(i);
@@ -397,25 +429,30 @@ impl Queue {
         if let Some(e) = self.caps_error.clone() {
             return self.fail(i, e);
         }
-        let (Some(caps), Some(media)) = (self.caps.clone(), self.items[i].media.as_ref()) else {
+        let (Some(caps), Some(media)) = (self.caps.clone(), self.items[i].media.clone()) else {
             return self.changed(i); // still waiting for one of them
         };
+        let media = &media;
         let profile = match self.profile_for(i) {
             Ok(p) => p,
             Err(e) => return self.fail(i, e),
         };
+        // Deep analysis first, when the profile's steps need it.
+        let wanted = analysis::needs(&profile, media);
+        let have = self.items[i].analysis.clone().unwrap_or_default();
+        let missing = have.missing(&wanted);
+        if !missing.is_empty() {
+            let names: Vec<&str> = missing.iter().map(|s| s.label()).collect();
+            self.items[i].activity = Some(format!("Analyzing {}…", names.join(", ")));
+            self.spawn_analysis(i, wanted);
+            return self.changed(i);
+        }
+        self.items[i].activity = None;
         let it = &self.items[i];
         // Tentative: shown while waiting, picked again when the job starts.
         let reserved = state::reserved_paths(&self.items);
-        let output = runner::output_path_avoiding(
-            &it.input,
-            self.config.out_dir.as_deref(),
-            &self.config.naming_template,
-            &profile.id,
-            &profile.container.format,
-            |p| reserved.contains(p),
-        );
-        let result = resolver::resolve(&profile, &caps, media, &it.input, &runner::partial_path(&output));
+        let output = self.output_for(i, &profile, &reserved);
+        let result = resolver::resolve_with(&profile, &caps, media, &have, None, &it.input, &runner::partial_path(&output));
         match result {
             Err(e) => self.fail(i, e.to_string()),
             Ok(plan) => {
@@ -432,6 +469,49 @@ impl Queue {
                 self.changed(i);
             }
         }
+    }
+
+    /// Where item `i` writes: its own target if it has one, else the app's settings.
+    fn output_for(&self, i: usize, profile: &Profile, reserved: &HashSet<PathBuf>) -> PathBuf {
+        let it = &self.items[i];
+        let taken = |p: &Path| reserved.contains(p);
+        match &it.target {
+            Some(OutputTarget::File(f)) => runner::exact_path_avoiding(f, &it.input, taken),
+            Some(OutputTarget::Dir(d)) => runner::output_path_avoiding(
+                &it.input,
+                Some(d),
+                &self.config.naming_template,
+                &profile.id,
+                &profile.container.format,
+                taken,
+            ),
+            None => runner::output_path_avoiding(
+                &it.input,
+                self.config.out_dir.as_deref(),
+                &self.config.naming_template,
+                &profile.id,
+                &profile.container.format,
+                taken,
+            ),
+        }
+    }
+
+    fn spawn_analysis(&mut self, i: usize, scans: Vec<analysis::Scan>) {
+        let it = &self.items[i];
+        let Some(media) = it.media.clone() else { return };
+        if !self.analyzing.insert(it.id) {
+            return; // already running; its result plans the item again
+        }
+        let (id, input) = (it.id, it.input.clone());
+        let ffmpeg = self.bins.ffmpeg.clone();
+        let cache = self.config.analysis_cache.clone();
+        let slots = self.analyze_slots.clone();
+        let tx = self.internal.clone();
+        tokio::spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            let a = analysis::analyze(&ffmpeg, &input, &media, &scans, cache.as_deref()).await;
+            let _ = tx.send(Internal::Analyzed(id, a));
+        });
     }
 
     /// Start every waiting item that has a free slot.
@@ -470,21 +550,15 @@ impl Queue {
             Ok(p) => p,
             Err(e) => return self.fail(i, e),
         };
-        let it = &self.items[i];
         // Pick the name now: an earlier job may have taken the tentative one.
-        let output = runner::output_path_avoiding(
-            &it.input,
-            self.config.out_dir.as_deref(),
-            &self.config.naming_template,
-            &profile.id,
-            &profile.container.format,
-            |p| reserved.contains(p),
-        );
+        let output = self.output_for(i, &profile, &reserved);
+        let it = &self.items[i];
         let partial = runner::partial_path(&output);
         let plan = if it.output.as_ref() == Some(&output) {
             plan
         } else {
-            match resolver::resolve(&profile, &caps, &media, &it.input, &partial) {
+            let a = it.analysis.clone().unwrap_or_default();
+            match resolver::resolve_with(&profile, &caps, &media, &a, None, &it.input, &partial) {
                 Ok(p) => p,
                 Err(e) => return self.fail(i, e.to_string()),
             }
@@ -495,11 +569,12 @@ impl Queue {
         });
         let job = Job {
             ffmpeg: self.bins.ffmpeg.clone(),
+            passes: plan.passes.clone(),
             args: plan.args.clone(),
             input: it.input.clone(),
             partial,
             output: output.clone(),
-            duration_sec: media.duration_sec,
+            duration_sec: plan.out_duration_sec,
             discard_if_not_smaller: profile.discard_if_not_smaller,
             log: log.clone(),
             verify: Some(VerifyWith { ffprobe: self.bins.ffprobe.clone(), source: Some(media) }),
@@ -572,9 +647,31 @@ impl Queue {
             Command::Add(files, profile) => {
                 let profile = profile.unwrap_or_else(|| self.config.default_profile.clone());
                 for input in files {
+                    // Absolute: pre-passes run with a work folder as the current directory.
+                    let input = std::path::absolute(&input).unwrap_or(input);
                     let id = self.next_id;
                     self.next_id += 1;
                     self.items.push(Item::new(id, input, profile.clone()));
+                    let i = self.items.len() - 1;
+                    self.dirty = true;
+                    self.emit(Update::Added(self.items[i].clone()));
+                    if self.library.entry(&profile).is_none() {
+                        self.fail(i, format!("Profile '{profile}' not found"));
+                    } else {
+                        self.spawn_probe(i);
+                    }
+                }
+            }
+            Command::AddJobs(jobs) => {
+                for j in jobs {
+                    let profile = j.profile.unwrap_or_else(|| self.config.default_profile.clone());
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let input = std::path::absolute(&j.input).unwrap_or(j.input);
+                    let mut it = Item::new(id, input, profile.clone());
+                    it.target = j.target;
+                    it.overrides = j.overrides;
+                    self.items.push(it);
                     let i = self.items.len() - 1;
                     self.dirty = true;
                     self.emit(Update::Added(self.items[i].clone()));
@@ -763,6 +860,19 @@ impl Queue {
                     Err(e) => self.fail(i, e),
                 }
             }
+            Internal::Analyzed(id, a) => {
+                self.analyzing.remove(&id);
+                let Some(i) = self.index(id) else { return };
+                let it = &mut self.items[i];
+                it.analysis.get_or_insert_with(Analysis::default).merge(a);
+                if it.state == State::Probing && it.media.is_some() {
+                    self.plan(i);
+                    self.schedule();
+                } else {
+                    self.items[i].activity = None;
+                    self.changed(i);
+                }
+            }
             Internal::Thumb(id, t) => {
                 let (Some(i), Some(t)) = (self.index(id), t) else { return };
                 self.items[i].thumbnail = Some(Arc::new(t));
@@ -778,6 +888,14 @@ impl Queue {
                     Event::Progress(p) => {
                         // Not worth a save: progress isn't persisted.
                         it.progress = Some(p);
+                        self.emit(Update::Changed(self.items[i].clone()));
+                        return;
+                    }
+                    Event::Finalizing => {
+                        let p = it.progress.get_or_insert_with(Default::default);
+                        p.finalizing = true;
+                        p.percent = 100.0;
+                        p.eta_sec = None;
                         self.emit(Update::Changed(self.items[i].clone()));
                         return;
                     }

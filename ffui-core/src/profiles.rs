@@ -12,6 +12,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::steps::{self, Mode, Step};
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,8 +33,9 @@ pub struct Profile {
     pub subtitles: String, // "drop-image-based" | "copy" | "drop-all"
     #[serde(default)]
     pub container: Container,
+    /// Improvement steps (see `steps`), each `auto` | `on` | `off`.
     #[serde(default)]
-    pub steps: Vec<serde_json::Value>,
+    pub steps: Vec<Step>,
     #[serde(default)]
     pub skip_if: SkipIf,
     /// Compression profiles: throw the output away if it isn't smaller than the input.
@@ -40,6 +43,38 @@ pub struct Profile {
     pub discard_if_not_smaller: bool,
     #[serde(default)]
     pub extra_args: Vec<String>,
+}
+
+impl Profile {
+    pub fn step(&self, id: &str) -> Option<&Step> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+
+    /// The step's mode; a step the profile doesn't list is off. `audio.loudnorm: true`
+    /// counts as a `loudnorm` step that is on.
+    pub fn mode(&self, id: &str) -> Mode {
+        match self.step(id) {
+            Some(s) => s.mode,
+            None if id == "loudnorm" && self.audio.loudnorm => Mode::On,
+            None => Mode::Off,
+        }
+    }
+
+    /// Set a step's mode, adding the step (with default parameters) if it isn't listed.
+    pub fn set_mode(&mut self, id: &str, mode: Mode) {
+        match self.steps.iter_mut().find(|s| s.id == id) {
+            Some(s) => s.mode = mode,
+            None => self.steps.push(Step::new(id, mode)),
+        }
+        if id == "loudnorm" && mode == Mode::Off {
+            self.audio.loudnorm = false;
+        }
+    }
+
+    /// Typed parameters of a step (defaults when the step isn't listed).
+    pub fn params<T: serde::de::DeserializeOwned + Default>(&self, id: &str) -> T {
+        self.step(id).and_then(|s| s.params().ok()).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +172,14 @@ const BUILT_IN_JSON: &[&str] = &[
     include_str!("../../profiles/small-720p-hevc.ffprofile.json"),
     include_str!("../../profiles/smallest-720p-av1.ffprofile.json"),
     include_str!("../../profiles/screen-recording.ffprofile.json"),
+    include_str!("../../profiles/clean-up-old-footage.ffprofile.json"),
+    include_str!("../../profiles/fix-stretched-video.ffprofile.json"),
+    include_str!("../../profiles/enhance-look.ffprofile.json"),
+    include_str!("../../profiles/strong-denoise.ffprofile.json"),
+    include_str!("../../profiles/stabilize.ffprofile.json"),
+    include_str!("../../profiles/fix-audio-levels.ffprofile.json"),
+    include_str!("../../profiles/hdr-to-sdr.ffprofile.json"),
+    include_str!("../../profiles/upscale-2x.ffprofile.json"),
 ];
 
 /// File extension of profile files.
@@ -410,6 +453,13 @@ pub fn validate(p: &Profile) -> Result<(), ProfileError> {
     if !["fast", "balanced", "small"].contains(&p.video.speed.as_str()) {
         return bad("video.speed must be fast, balanced or small");
     }
+    if p.limits.max_file_size_mb == Some(0) {
+        return bad("limits.maxFileSizeMB must be at least 1");
+    }
+    if !["compress", "improve"].contains(&p.category.as_str()) {
+        return bad("category must be compress or improve");
+    }
+    steps::validate(&p.steps).map_err(ProfileError::Invalid)?;
     Ok(())
 }
 

@@ -1,0 +1,84 @@
+{
+  "id": "clean-up-old-footage",
+  "name": "Clean up old footage",
+  "category": "improve",
+  "schemaVersion": 1,
+  "video": {
+    "codecs": [
+      "h264",
+      "hevc"
+    ],
+    "backends": [
+      "nvenc",
+      "qsv",
+      "videotoolbox",
+      "amf",
+      "vaapi",
+      "software"
+    ],
+    "quality": 80,
+    "bitDepth": 8,
+    "speed": "balanced"
+  },
+  "limits": {
+    "maxShortSide": null,
+    "maxLongSide": null,
+    "maxFps": null,
+    "maxVideoBitrateK": null,
+    "maxFileSizeMB": null,
+    "allowUpscale": false,
+    "maxBitrateRatio": null,
+    "minVideoBitrateK": null
+  },
+  "audio": {
+    "codec": "aac",
+    "bitrateK": 192,
+    "maxChannels": 2,
+    "maxTracks": null,
+    "copyIfWithin": true,
+    "loudnorm": false
+  },
+  "subtitles": "copy",
+  "container": {
+    "format": "mp4",
+    "faststart": true
+  },
+  "steps": [
+    {
+      "id": "deinterlace",
+      "mode": "auto"
+    },
+    {
+      "id": "blacktrim",
+      "mode": "auto"
+    },
+    {
+      "id": "aspect",
+      "mode": "auto"
+    },
+    {
+      "id": "crop",
+      "mode": "auto"
+    },
+    {
+      "id": "denoise",
+      "mode": "on",
+      "params": {
+        "strength": "medium"
+      }
+    },
+    {
+      "id": "enhance",
+      "mode": "auto"
+    },
+    {
+      "id": "loudnorm",
+      "mode": "auto"
+    }
+  ],
+  "skipIf": {
+    "withinAllLimits": true
+  },
+  "discardIfNotSmaller": false,
+  "extraArgs": []
+}

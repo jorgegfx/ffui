@@ -22,7 +22,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ffui_core::analysis;
+use ffui_core::aspect;
 use ffui_core::capabilities::Capabilities;
+use ffui_core::jobfile;
+use ffui_core::preview::{self, Preview};
+use ffui_core::thumbnail;
 use ffui_core::diagnostics;
 use ffui_core::locator::{self, Binaries};
 use ffui_core::profiles::Library;
@@ -56,6 +61,24 @@ struct App {
     selected: Option<ItemId>,
     /// Test runs keep the queue in memory.
     persist_queue: bool,
+    /// Preview + compare being shown, if any.
+    player: Option<Player>,
+    /// Bumped for every preview or picker request, so a late result is dropped.
+    preview_gen: u64,
+}
+
+/// A finished preview playing in File detail.
+struct Player {
+    id: ItemId,
+    before: Vec<Image>,
+    after: Vec<Image>,
+    frame: usize,
+    _timer: slint::Timer,
+    preview: Preview,
+}
+
+fn rgba_image(rgba: &[u8], w: u32, h: u32) -> Image {
+    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba, w, h))
 }
 
 thread_local! {
@@ -114,6 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         b.set_files(rows.clone().into());
         b.set_quality_choices(view::choice_labels(view::QUALITY_CHOICES));
         b.set_resolution_choices(view::choice_labels(view::RESOLUTION_CHOICES));
+        b.set_step_choices(view::step_choice_labels());
         b.set_backends(view::backend_labels());
         b.set_app_version(env!("CARGO_PKG_VERSION").into());
         b.set_data_dir(data_dir().map(|d| d.display().to_string()).unwrap_or_default().into());
@@ -136,6 +160,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             settings_path,
             selected: None,
             persist_queue: test.is_none(),
+            player: None,
+            preview_gen: 0,
         })
     });
     with_app(|a| {
@@ -161,7 +187,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WindowEvent::DroppedFile(p) => {
                 with_app(|a| {
                     a.ui(|ui| ui.global::<Bridge>().set_hovering(false));
-                    a.add(queue::expand(p));
+                    if p.to_string_lossy().to_ascii_lowercase().ends_with(jobfile::SUFFIX) {
+                        a.import_queue(p);
+                    } else {
+                        a.add(queue::expand(p));
+                    }
                 });
             }
             _ => {}
@@ -214,6 +244,22 @@ fn wire_callbacks(ui: &MainWindow) {
     b.on_add_folder(|| {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
             with_app(|a| a.add(queue::expand(&dir)));
+        }
+    });
+    b.on_import_queue(|| {
+        let picked = rfd::FileDialog::new().set_title("Import queue").add_filter("Queue file", &["json"]).pick_file();
+        if let Some(p) = picked {
+            with_app(|a| a.import_queue(&p));
+        }
+    });
+    b.on_export_queue(|| {
+        let picked = rfd::FileDialog::new()
+            .set_title("Export queue")
+            .set_file_name(format!("queue{}", jobfile::SUFFIX))
+            .add_filter("Queue file", &["json"])
+            .save_file();
+        if let Some(p) = picked {
+            with_app(|a| a.export_queue(&p));
         }
     });
     b.on_clear_finished(move || q(&|q| q.clear_finished()));
@@ -284,8 +330,36 @@ fn wire_callbacks(ui: &MainWindow) {
 
     // --- file detail ----------------------------------------------------------------
     b.on_set_overrides(move |i, quality, resolution| {
-        let o = view::overrides_from(quality, resolution);
-        q(&|q| q.set_overrides(id(i), o));
+        with_app(|a| {
+            let base = a.items.get(&id(i)).map(|it| it.overrides.clone()).unwrap_or_default();
+            a.set_overrides(id(i), view::overrides_from(quality, resolution, &base));
+        });
+    });
+    b.on_set_step(move |i, step, choice| {
+        with_app(|a| {
+            let base = a.items.get(&id(i)).map(|it| it.overrides.clone()).unwrap_or_default();
+            a.set_overrides(id(i), view::with_step(&base, &step, choice));
+        });
+    });
+    b.on_open_picker(move |i| {
+        with_app(|a| a.open_picker(id(i)));
+    });
+    b.on_close_picker(|| {
+        with_app(|a| a.ui(|ui| ui.global::<Bridge>().set_picker_open(false)));
+    });
+    b.on_pick_aspect(move |i, dar| {
+        with_app(|a| {
+            let base = a.items.get(&id(i)).map(|it| it.overrides.clone()).unwrap_or_default();
+            let dar = (!dar.is_empty()).then_some(dar.as_str());
+            a.set_overrides(id(i), view::with_aspect(&base, dar));
+            a.ui(|ui| ui.global::<Bridge>().set_picker_open(false));
+        });
+    });
+    b.on_make_preview(move |i| {
+        with_app(|a| a.make_preview(id(i)));
+    });
+    b.on_close_preview(|| {
+        with_app(|a| a.close_preview());
     });
 
     // --- capabilities -----------------------------------------------------------------
@@ -369,6 +443,7 @@ impl App {
             naming_template: self.settings.naming_template.clone(),
             log_dir: runner::log_dir(),
             default_profile: self.settings.default_profile.clone(),
+            analysis_cache: analysis::default_cache_dir(),
         };
         let (q, mut updates) = {
             let _rt = self.rt.enter();
@@ -516,7 +591,12 @@ impl App {
     // --- selection and File detail ---------------------------------------------------
 
     fn select(&mut self, id: Option<ItemId>) {
-        self.selected = id.filter(|i| self.items.contains_key(i));
+        let id = id.filter(|i| self.items.contains_key(i));
+        if id != self.selected {
+            self.close_preview();
+            self.ui(|ui| ui.global::<Bridge>().set_picker_open(false));
+        }
+        self.selected = id;
         self.ui(|ui| ui.global::<Bridge>().set_selected_id(self.selected.map_or(-1, |i| i as i32)));
         self.refresh_detail();
         self.ui(|ui| ui.invoke_focus_keys());
@@ -527,7 +607,8 @@ impl App {
             self.ui(|ui| ui.global::<Bridge>().set_has_detail(false));
             return;
         };
-        let detail = view::detail(it, self.bins.as_ref().map(|b| b.ffmpeg.as_path()));
+        let profile = self.library.get(&it.profile_id).ok();
+        let detail = view::detail(it, self.bins.as_ref().map(|b| b.ffmpeg.as_path()), profile.as_ref());
         let (qi, ri) = view::override_indices(&it.overrides);
         let pi = self.profile_index(&it.profile_id);
         self.ui(|ui| {
@@ -538,6 +619,172 @@ impl App {
             b.set_detail_resolution_index(ri);
             b.set_has_detail(true);
         });
+    }
+
+    fn set_overrides(&self, id: ItemId, o: queue::Overrides) {
+        if let Some(q) = &self.queue {
+            q.set_overrides(id, o);
+        }
+    }
+
+    // --- queue files -------------------------------------------------------------------
+
+    fn import_queue(&self, path: &Path) {
+        let Some(q) = &self.queue else {
+            return self.notice("FFmpeg wasn't found, so files can't be added. Choose it on the Capabilities screen.");
+        };
+        match jobfile::check(path, &self.library, &self.settings.default_profile) {
+            Err(e) => self.notice(format!("Couldn't import {}: {e}", path.display())),
+            Ok(report) => {
+                let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                self.notice(if report.rejected.is_empty() { String::new() } else { format!("{name}: {}", report.summary()) });
+                q.add_jobs(report.jobs);
+            }
+        }
+    }
+
+    fn export_queue(&self, path: &Path) {
+        let base = path.parent().unwrap_or(Path::new(""));
+        let items: Vec<&Item> = self
+            .rows
+            .iter()
+            .filter_map(|r| self.items.get(&(r.id as ItemId)))
+            .filter(|it| !it.state.is_finished())
+            .collect();
+        let file = jobfile::export(
+            items.iter().map(|it| jobfile::ExportItem {
+                input: &it.input,
+                profile: &it.profile_id,
+                target: it.target.as_ref(),
+                overrides: &it.overrides,
+            }),
+            base,
+        );
+        let n = file.jobs.len();
+        match std::fs::write(path, jobfile::to_json(&file)) {
+            Ok(()) => self.notice(format!("Exported {n} unfinished file(s) to {}", path.display())),
+            Err(e) => self.notice(format!("Couldn't write {}: {e}", path.display())),
+        }
+    }
+
+    // --- "Looks stretched?" and preview ---------------------------------------------------
+
+    fn open_picker(&mut self, id: ItemId) {
+        let (Some(it), Some(bins)) = (self.items.get(&id), &self.bins) else { return };
+        let Some(v) = it.media.as_ref().and_then(|m| m.video.as_ref()) else { return };
+        let shown = aspect::check(v).shown as f32;
+        let at = thumbnail::pick_time(it.media.as_ref().map_or(0.0, |m| m.duration_sec));
+        let (ffmpeg, input) = (bins.ffmpeg.clone(), it.input.clone());
+        self.preview_gen += 1;
+        let generation = self.preview_gen;
+        self.ui(|ui| {
+            let b = ui.global::<Bridge>();
+            b.set_picker_shown_ratio(shown);
+            b.set_picker_loading(true);
+            b.set_picker_open(true);
+        });
+        self.rt.spawn(async move {
+            let still = preview::still(&ffmpeg, &input, at).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|a| {
+                    if a.preview_gen != generation {
+                        return;
+                    }
+                    match still {
+                        Some(f) => {
+                            let img = rgba_image(&f.frames[0], f.width, f.height);
+                            a.ui(|ui| {
+                                let b = ui.global::<Bridge>();
+                                b.set_picker_still(img);
+                                b.set_picker_loading(false);
+                            });
+                        }
+                        None => {
+                            a.ui(|ui| ui.global::<Bridge>().set_picker_open(false));
+                            a.notice("Couldn't read a frame from this file.");
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn make_preview(&mut self, id: ItemId) {
+        let (Some(it), Some(bins), Some(caps)) = (self.items.get(&id), &self.bins, &self.caps) else { return };
+        let Some(media) = it.media.clone() else { return };
+        let profile = match self.library.get(&it.profile_id) {
+            Ok(p) => it.overrides.apply(&p),
+            Err(e) => return self.notice(e.to_string()),
+        };
+        let analysis = it.analysis.clone().unwrap_or_default();
+        let (ffmpeg, caps, input) = (bins.ffmpeg.clone(), caps.clone(), it.input.clone());
+        self.close_preview();
+        self.preview_gen += 1;
+        let generation = self.preview_gen;
+        self.ui(|ui| ui.global::<Bridge>().set_preview_state("working".into()));
+        self.rt.spawn(async move {
+            let r = preview::render(&ffmpeg, &profile, &caps, &media, &analysis, &input).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                let late = with_app(|a| a.preview_ready(id, generation, r));
+                if let Some(Some(p)) = late {
+                    p.discard();
+                }
+            });
+        });
+    }
+
+    /// Show a finished preview. Returns it back when it's no longer wanted (to discard).
+    fn preview_ready(&mut self, id: ItemId, generation: u64, r: Result<Preview, String>) -> Option<Preview> {
+        if generation != self.preview_gen || self.selected != Some(id) {
+            return r.ok();
+        }
+        let p = match r {
+            Ok(p) => p,
+            Err(e) => {
+                self.ui(|ui| ui.global::<Bridge>().set_preview_state(format!("Preview failed: {e}").into()));
+                return None;
+            }
+        };
+        let imgs = |f: &preview::Frames| f.frames.iter().map(|x| rgba_image(x, f.width, f.height)).collect::<Vec<_>>();
+        let (before, after) = (imgs(&p.source), imgs(&p.result));
+        let full = self.items.get(&id).and_then(|it| it.plan.as_ref()).map_or(0.0, |pl| pl.out_duration_sec);
+        let info = view::preview_info(&p, full);
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(1000 / preview::FPS as u64), || {
+            with_app(|a| a.preview_tick());
+        });
+        self.ui(|ui| {
+            let b = ui.global::<Bridge>();
+            b.set_preview_before(before[0].clone());
+            b.set_preview_after(after[0].clone());
+            b.set_preview_info(info.into());
+            b.set_preview_playing(true);
+            b.set_preview_state("ready".into());
+        });
+        self.player = Some(Player { id, before, after, frame: 0, _timer: timer, preview: p });
+        None
+    }
+
+    fn preview_tick(&mut self) {
+        let playing = self.ui.upgrade().is_some_and(|ui| ui.global::<Bridge>().get_preview_playing());
+        let Some(pl) = self.player.as_mut().filter(|_| playing) else { return };
+        let n = pl.before.len().min(pl.after.len()).max(1);
+        pl.frame = (pl.frame + 1) % n;
+        let (b, a) = (pl.before[pl.frame.min(pl.before.len() - 1)].clone(), pl.after[pl.frame.min(pl.after.len() - 1)].clone());
+        self.ui(|ui| {
+            let g = ui.global::<Bridge>();
+            g.set_preview_before(b);
+            g.set_preview_after(a);
+        });
+    }
+
+    fn close_preview(&mut self) {
+        self.preview_gen += 1;
+        if let Some(p) = self.player.take() {
+            p.preview.discard();
+            let _ = p.id;
+        }
+        self.ui(|ui| ui.global::<Bridge>().set_preview_state("".into()));
     }
 
     fn move_selection(&mut self, delta: i32) {
