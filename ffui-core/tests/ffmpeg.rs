@@ -122,7 +122,26 @@ async fn next_progress(rx: &mut mpsc::UnboundedReceiver<Event>, within: Duration
 #[ignore = "needs ffmpeg on PATH"]
 async fn pause_resume_and_cancel() {
     let bins = locator::locate(None).await.unwrap();
-    let dir = scratch("cancel");
+    pause_resume_cancel_check(&bins.ffmpeg, &[], "cancel").await;
+}
+
+/// The same through a launcher that runs ffmpeg as a child process, like the Chocolatey
+/// and Scoop shims (`C:\ProgramData\chocolatey\bin\ffmpeg.exe` on the CI runner):
+/// pause and cancel must reach the real ffmpeg, not just the launcher.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "needs ffmpeg on PATH"]
+async fn pause_resume_and_cancel_through_a_launcher() {
+    let bins = locator::locate(None).await.unwrap();
+    let cmd = PathBuf::from(std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()));
+    let ffmpeg = bins.ffmpeg.to_string_lossy().into_owned();
+    pause_resume_cancel_check(&cmd, &["/c".to_string(), ffmpeg], "launcher").await;
+}
+
+/// Run a long encode with `program` (`prefix` before ffmpeg's own args), pause, check no
+/// progress arrives, resume, cancel, and check it stopped and cleaned up.
+async fn pause_resume_cancel_check(program: &Path, prefix: &[String], name: &str) {
+    let dir = scratch(name);
     let output = dir.join("long.mp4");
     let partial = runner::partial_path(&output);
     // A 2-minute encode read at real-time speed (`-re`), so it outlasts this test on any
@@ -138,8 +157,9 @@ async fn pause_resume_and_cancel() {
     .into_iter()
     .chain([partial.to_string_lossy().into_owned()])
     .collect();
+    let args: Vec<String> = prefix.iter().cloned().chain(args).collect();
     let job = Job {
-        ffmpeg: bins.ffmpeg.clone(),
+        ffmpeg: program.to_path_buf(),
         passes: vec![],
         args,
         input: dir.join("unused"),
@@ -169,7 +189,8 @@ async fn pause_resume_and_cancel() {
     let outcome = handle.await.unwrap();
     assert_eq!(outcome, Outcome::Cancelled);
     assert!(t.elapsed() < runner::CANCEL_KILL, "stopped in {:?}", t.elapsed());
-    assert!(!partial.exists(), "partial file deleted");
+    // On Windows a still-running ffmpeg keeps the file open, so it couldn't be deleted.
+    assert!(!partial.exists(), "partial file deleted (and no ffmpeg left writing it)");
     assert!(!output.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

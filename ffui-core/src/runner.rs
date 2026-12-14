@@ -368,6 +368,9 @@ async fn stop_gracefully(
     if let Ok(s) = tokio::time::timeout(CANCEL_KILL - CANCEL_GRACE, child.wait()).await {
         return s;
     }
+    if let Some(pid) = pid {
+        kill_descendants(pid); // a launcher's child (the real ffmpeg) would outlive it
+    }
     let _ = child.start_kill();
     child.wait().await
 }
@@ -630,11 +633,16 @@ fn terminate(pid: u32) {
     }
 }
 
-/// Windows has no SIGSTOP: suspend or resume every thread of the process.
+/// Windows has no SIGSTOP: suspend or resume every thread of the process and of its
+/// descendants.
 ///
-/// A thread snapshot can miss threads the process starts while we walk it, and those
-/// keep running. So suspending repeats the walk until one finds no thread it hasn't
-/// already suspended; each thread is suspended exactly once, so one resume pass undoes it.
+/// Descendants matter because the `ffmpeg.exe` found on PATH can be a launcher that runs
+/// the real ffmpeg as a child (Chocolatey and Scoop shims): suspending only the launcher
+/// leaves the encode running.
+///
+/// A thread snapshot can miss threads a process starts while we walk it, and those keep
+/// running. So suspending repeats the walk until one finds no thread it hasn't already
+/// suspended; each thread is suspended exactly once, so one resume pass undoes it.
 #[cfg(windows)]
 fn set_suspended(pid: u32, suspend: bool) -> io::Result<()> {
     use std::collections::HashSet;
@@ -644,9 +652,9 @@ fn set_suspended(pid: u32, suspend: bool) -> io::Result<()> {
     };
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
 
-    /// One snapshot walk: apply to each thread of `pid` not in `done`, record it there.
+    /// One snapshot walk: apply to each thread of `pids` not in `done`, record it there.
     /// Returns how many threads it touched.
-    fn pass(pid: u32, suspend: bool, done: &mut HashSet<u32>) -> io::Result<usize> {
+    fn pass(pids: &HashSet<u32>, suspend: bool, done: &mut HashSet<u32>) -> io::Result<usize> {
         // SAFETY: documented Win32 calls; every handle opened here is closed here.
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -659,7 +667,7 @@ fn set_suspended(pid: u32, suspend: bool) -> io::Result<()> {
             let mut more = Thread32First(snap, &mut entry);
             while more != 0 {
                 let tid = entry.th32ThreadID;
-                if entry.th32OwnerProcessID == pid && !done.contains(&tid) {
+                if pids.contains(&entry.th32OwnerProcessID) && !done.contains(&tid) {
                     let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, tid);
                     if !thread.is_null() {
                         let prev = if suspend { SuspendThread(thread) } else { ResumeThread(thread) };
@@ -678,19 +686,87 @@ fn set_suspended(pid: u32, suspend: bool) -> io::Result<()> {
     }
 
     let mut done = HashSet::new();
-    if pass(pid, suspend, &mut done)? == 0 {
+    if pass(&process_tree(pid)?, suspend, &mut done)? == 0 {
         return Err(io::Error::other(format!("no threads found for process {pid}")));
     }
     if suspend {
-        // Bounded: a process can't start threads once all of its threads are suspended.
+        // Bounded: a process can't start threads (or children) once all of its threads
+        // are suspended.
         for _ in 0..16 {
-            if pass(pid, true, &mut done)? == 0 {
+            if pass(&process_tree(pid)?, true, &mut done)? == 0 {
                 break;
             }
         }
     }
     Ok(())
 }
+
+/// `pid` and every process descended from it.
+#[cfg(windows)]
+fn process_tree(pid: u32) -> io::Result<std::collections::HashSet<u32>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let mut parent_of: Vec<(u32, u32)> = Vec::new();
+    // SAFETY: documented Win32 calls; the snapshot handle is closed here.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut entry);
+        while more != 0 {
+            parent_of.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            more = Process32NextW(snap, &mut entry);
+        }
+        CloseHandle(snap);
+    }
+    Ok(descendants(pid, &parent_of))
+}
+
+/// `root` plus everything below it in a (pid, parent pid) list. Windows reuses pids, so
+/// a stale parent id could point anywhere; walking down from `root` only follows links
+/// that exist now.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn descendants(root: u32, parent_of: &[(u32, u32)]) -> std::collections::HashSet<u32> {
+    let mut tree = std::collections::HashSet::from([root]);
+    loop {
+        let before = tree.len();
+        for &(p, parent) in parent_of {
+            if p != parent && tree.contains(&parent) {
+                tree.insert(p);
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
+}
+
+/// Kill the processes started by `pid` (not `pid` itself: the caller kills its child).
+#[cfg(windows)]
+fn kill_descendants(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let Ok(tree) = process_tree(pid) else { return };
+    for p in tree.into_iter().filter(|p| *p != pid) {
+        // SAFETY: documented Win32 calls; the handle is closed here.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, p);
+            if !h.is_null() {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// Unix launchers `exec` ffmpeg (same pid), so there is nothing extra to kill.
+#[cfg(unix)]
+fn kill_descendants(_pid: u32) {}
 
 /// Windows has no SIGTERM for console-less children; the kill step handles it.
 #[cfg(windows)]
@@ -722,6 +798,16 @@ mod tests {
         assert_eq!(end.percent, 100.0);
         assert_eq!(end.out_time_sec, 25.0, "N/A keeps the last value");
         assert_eq!(end.eta_sec, None);
+    }
+
+    #[test]
+    fn descendants_follow_parent_links_down_only() {
+        // 10 → 11 (launcher → ffmpeg) → 12; 20 is unrelated; 13's parent 99 is gone.
+        let procs = [(10, 1), (11, 10), (12, 11), (20, 1), (13, 99), (0, 0)];
+        let mut t: Vec<u32> = descendants(10, &procs).into_iter().collect();
+        t.sort();
+        assert_eq!(t, [10, 11, 12]);
+        assert_eq!(descendants(12, &procs).len(), 1);
     }
 
     #[test]
