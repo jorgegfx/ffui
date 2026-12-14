@@ -124,11 +124,14 @@ async fn pause_resume_and_cancel() {
     let dir = scratch("cancel");
     let output = dir.join("long.mp4");
     let partial = runner::partial_path(&output);
-    // A slow 2-minute encode that would take far longer than this test.
+    // A 2-minute encode read at real-time speed (`-re`), so it outlasts this test on any
+    // machine. Throttling the input, not the encoder, keeps CPU load low on slow CI
+    // runners and lets `q` finish quickly: a `veryslow` preset holds a deep lookahead
+    // that can take longer than CANCEL_KILL to flush there.
     let args: Vec<String> = [
         "-hide_banner", "-y", "-nostats", "-progress", "pipe:1", "-stats_period", "0.2",
-        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-t", "120",
-        "-c:v", "libx264", "-preset", "veryslow",
+        "-re", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-t", "120",
+        "-c:v", "libx264", "-preset", "ultrafast",
     ]
     .map(String::from)
     .into_iter()

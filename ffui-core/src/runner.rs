@@ -478,42 +478,62 @@ fn terminate(pid: u32) {
 }
 
 /// Windows has no SIGSTOP: suspend or resume every thread of the process.
+///
+/// A thread snapshot can miss threads the process starts while we walk it, and those
+/// keep running. So suspending repeats the walk until one finds no thread it hasn't
+/// already suspended; each thread is suspended exactly once, so one resume pass undoes it.
 #[cfg(windows)]
 fn set_suspended(pid: u32, suspend: bool) -> io::Result<()> {
+    use std::collections::HashSet;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
 
-    // SAFETY: documented Win32 calls; every handle opened here is closed here.
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let mut entry: THREADENTRY32 = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        let mut touched = 0;
-        let mut more = Thread32First(snap, &mut entry);
-        while more != 0 {
-            if entry.th32OwnerProcessID == pid {
-                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                if !thread.is_null() {
-                    if suspend {
-                        SuspendThread(thread);
-                    } else {
-                        ResumeThread(thread);
-                    }
-                    CloseHandle(thread);
-                    touched += 1;
-                }
+    /// One snapshot walk: apply to each thread of `pid` not in `done`, record it there.
+    /// Returns how many threads it touched.
+    fn pass(pid: u32, suspend: bool, done: &mut HashSet<u32>) -> io::Result<usize> {
+        // SAFETY: documented Win32 calls; every handle opened here is closed here.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
             }
-            more = Thread32Next(snap, &mut entry);
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut touched = 0;
+            let mut more = Thread32First(snap, &mut entry);
+            while more != 0 {
+                let tid = entry.th32ThreadID;
+                if entry.th32OwnerProcessID == pid && !done.contains(&tid) {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, tid);
+                    if !thread.is_null() {
+                        let prev = if suspend { SuspendThread(thread) } else { ResumeThread(thread) };
+                        CloseHandle(thread);
+                        if prev != u32::MAX {
+                            done.insert(tid);
+                            touched += 1;
+                        }
+                    }
+                }
+                more = Thread32Next(snap, &mut entry);
+            }
+            CloseHandle(snap);
+            Ok(touched)
         }
-        CloseHandle(snap);
-        if touched == 0 {
-            return Err(io::Error::other(format!("no threads found for process {pid}")));
+    }
+
+    let mut done = HashSet::new();
+    if pass(pid, suspend, &mut done)? == 0 {
+        return Err(io::Error::other(format!("no threads found for process {pid}")));
+    }
+    if suspend {
+        // Bounded: a process can't start threads once all of its threads are suspended.
+        for _ in 0..16 {
+            if pass(pid, true, &mut done)? == 0 {
+                break;
+            }
         }
     }
     Ok(())
